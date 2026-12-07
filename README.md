@@ -1,2 +1,5 @@
-# violet-flame-play
-Violet Flame - browser game by KoiFlame Studios LLC
+# Violet Flame
+
+Play: https://carlsonmichael6453.github.io/violet-flame-play/
+
+by KoiFlame Studios LLC

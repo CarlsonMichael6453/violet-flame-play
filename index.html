@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#07060d" />
+    <title>Violet Flame — KoiFlame Studios LLC</title>
+    <script type="module" crossorigin src="./assets/index-OFT-wfYj.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-CYkH8bnR.css">
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <div id="vignette"></div>
+
+    <header id="brand">
+      <p class="studio">KoiFlame Studios LLC</p>
+      <h1>Violet Flame</h1>
+      <p id="status">Perched</p>
+    </header>
+
+    <p id="prompt"></p>
+    <div id="reticle"></div>
+
+    <div id="abilities">
+      <button id="btn-onryo" class="ability onryo" type="button">
+        <span class="wash"></span>
+        <span class="key">Q</span>
+        <span class="name">Vipers</span>
+        <span class="sub">Striped hebi</span>
+      </button>
+      <button id="btn-kitsune" class="ability kitsune" type="button">
+        <span class="wash"></span>
+        <span class="key">E</span>
+        <span class="name">Kitsunebi</span>
+        <span class="sub">Foxfire</span>
+      </button>
+    </div>
+
+    <button id="quality" type="button" title="Cycle quality">high</button>
+    <button id="settings-open" type="button" aria-label="Settings">⚙</button>
+
+    <section id="settings" class="hidden">
+      <div class="card">
+        <p class="studio">Settings</p>
+        <h2>Look</h2>
+        <label class="toggle">
+          <span>Invert vertical</span>
+          <input id="invert-vertical" type="checkbox" checked />
+        </label>
+        <label class="toggle">
+          <span>Invert horizontal</span>
+          <input id="invert-horizontal" type="checkbox" />
+        </label>
+        <p class="lede">Vertical starts inverted. Horizontal does not. This applies to the stick and the mouse.</p>
+        <button id="settings-close" type="button">Close</button>
+      </div>
+    </section>
+
+    <div id="touch">
+      <div id="stick" class="stick"><div class="knob"></div></div>
+      <div class="touch-buttons">
+        <button id="t-flap" type="button">Flap</button>
+        <button id="t-land" type="button">Take off</button>
+        <button id="t-onryo" class="ability onryo" type="button">Vipers</button>
+        <button id="t-kitsune" class="ability kitsune" type="button">Foxfire</button>
+      </div>
+    </div>
+
+    <section id="gate">
+      <div class="card">
+        <p class="studio">KoiFlame Studios LLC</p>
+        <h1>Violet Flame</h1>
+        <p class="lede">Fly as Shion, a raven of the ink-wash night. Call the crimson vipers, or the green foxfire.</p>
+        <button id="start" type="button">Enter the night</button>
+        <ul>
+          <li>Mouse or arrows to steer. W or Space flaps. S dives.</li>
+          <li>C lands on a standing stone when you are close.</li>
+          <li>Q summons the striped vipers. E summons Kitsunebi.</li>
+          <li>On a phone, use the stick and the buttons. The gear opens look settings.</li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="help" class="hidden">
+      <div class="card">
+        <p class="studio">Flight</p>
+        <ul>
+          <li>Look with the mouse after you click the scene. Esc releases it.</li>
+          <li>Hold W, Up, or Space to flap and climb. Release to glide.</li>
+          <li>S or Down dives and slows you. A and D turn.</li>
+          <li>C lands when a stone perch is near.</li>
+          <li>Q or left click: Vipers. E or right click: Kitsunebi.</li>
+          <li>G cycles quality. H hides this note. The gear inverts look.</li>
+        </ul>
+      </div>
+    </section>
+
+    <div id="loading">
+      <p class="studio">KoiFlame Studios LLC</p>
+      <h1>Violet Flame</h1>
+      <div id="load-bar"><div id="load-fill"></div></div>
+      <p id="load-text">Waking</p>
+    </div>
+
+  </body>
+</html>
