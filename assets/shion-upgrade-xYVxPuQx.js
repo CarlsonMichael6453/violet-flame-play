@@ -40,6 +40,7 @@
  *   58 world     the shape of the land (one function, in JavaScript and GLSL) and its baked maps
  *   60 land      terrain, stones, rocks, grass, reeds, water, the light over the first stone
  *   62 snow      the storm in the high basin: falling snow, pines, wind, light
+ *   64 creatures the models from the transfer bundle: Yuki-onna, the smoke fish, the shard swarm, the ink shapeshifter
  *   70 post      fog, the storm's bank of cloud, depth of field, grade
  *   80 governor  sheds extras if the frame rate stays low
  *   90 debug     window.__violet.up
@@ -50,7 +51,7 @@ let G = null;     // the game object
 let CTX = null;   // everything the bundle handed over
 
 const UP = {
-  version: '2026-12-08.1',
+  version: '2026-12-08.2',
   active: false,
   tier: null,
   errors: [],
@@ -243,6 +244,7 @@ async function setupAll(rep) {
   rep(0.86, 'Shaping the moor');
   stage('land', setupLand);
   stage('snow', setupSnow);
+  stage('creatures', setupCreatures);
   await nextFrame();
   rep(0.93, 'Letting the mist in');
   stage('foes', setupFoes);
@@ -275,7 +277,7 @@ function setupFrameHooks() {
   g.world.update = function (birdPos, camPos) {
     stockWorldUpdate(birdPos, camPos);
     const dt = UP.dt || 0.016;
-    try { updateSky(dt); updateLand(dt); updateSnow(dt); updateWind(dt); updateFoes(dt); updateAim(dt); updateDragon(dt); } catch (e) { if (!UP.frameErr) { UP.frameErr = true; warn('frame', e); } }
+    try { updateSky(dt); updateLand(dt); updateSnow(dt); updateWind(dt); updateFoes(dt); updateAim(dt); updateDragon(dt); updateCreatures(dt); } catch (e) { if (!UP.frameErr) { UP.frameErr = true; warn('frame', e); } }
     if (DBG.orbit) dbgOrbit();
   };
 }
@@ -4076,6 +4078,303 @@ function buildPines() {
 }
 
 // ============================================================================
+// 64 creatures — the models from the transfer bundle, each given a place.
+//
+//   Yuki-onna          stands in the snow by the stone in the storm basin
+//   Pink Smoke Fish    glides round the largest island of the lake
+//   Shard Swarm        a hundred black needles over the moor to the south-east,
+//                      running through their shapes
+//   Ink Shapeshifter   a pool of ink on the moor to the north-west; it wakes
+//                      when she comes near and rises into one form after another
+//
+// They are loaded with the game's own glTF loader once the game is running, so
+// none of them holds up the start, and each is drawn only from near enough to
+// be seen. Files with hundreds of small meshes are welded into one mesh per
+// material first: a figure of 266 parts would otherwise be 266 draws a frame.
+// ============================================================================
+
+const CRE = {
+  list: [], yuki: null, fish: null, swarm: null, ink: null,
+  P: {
+    see: 520,                                   // metres from the camera beyond which none of them is drawn
+    fish: { scale: 2.2, radius: 74, speed: 4.2, height: 6.5 },
+    swarm: { x: 260, z: -180, radius: 62, speed: 2.6, lift: 2.5 },
+    ink: { x: -230, z: 170, wake: 95, sleep: 190, hold: [11, 18] },
+  },
+};
+const INK_FORMS = ['horse', 'bird', 'whale', 'cat'];
+
+function setupCreatures() {
+  if (!T.GLTFLoader) { warn('creatures: no glTF loader was handed over'); return; }
+  const fail = (what) => (e) => { warn('creature not loaded: ' + what, e); UP.errors && UP.errors.push(what + ': ' + (e && e.message)); };
+  loadYuki().catch(fail('yuki-onna'));
+  loadFish().catch(fail('pink smoke fish'));
+  loadSwarm().catch(fail('shard swarm'));
+  loadInk().catch(fail('ink shapeshifter'));
+}
+
+function loadGLB(url) { return new T.GLTFLoader().loadAsync(url); }
+
+// Every plain mesh under root, welded into one mesh per material and expressed in root's own space.
+// The result replaces root's children. Mirrored parts have their triangles turned back the right way.
+function weldMeshes(root) {
+  root.updateMatrixWorld(true);
+  const inv = new T.Matrix4().copy(root.matrixWorld).invert(), m = new T.Matrix4(), nm = new T.Matrix3(), v = new T.Vector3(), groups = new Map();
+  root.traverse((o) => {
+    if (!o.isMesh || o.isSkinnedMesh || o === root) return;
+    const g = o.geometry, pos = g.attributes.position, nor = g.attributes.normal, uv = g.attributes.uv, idx = g.index;
+    let b = groups.get(o.material);
+    if (!b) { b = { pos: [], nor: [], uv: [], idx: [], n: 0, mat: o.material }; groups.set(o.material, b); }
+    m.multiplyMatrices(inv, o.matrixWorld); nm.getNormalMatrix(m);
+    const flip = m.determinant() < 0;
+    for (let i = 0; i < pos.count; i++) {
+      v.fromBufferAttribute(pos, i).applyMatrix4(m); b.pos.push(v.x, v.y, v.z);
+      if (nor) { v.fromBufferAttribute(nor, i).applyMatrix3(nm).normalize(); b.nor.push(v.x, v.y, v.z); } else b.nor.push(0, 1, 0);
+      if (uv) b.uv.push(uv.getX(i), uv.getY(i)); else b.uv.push(0, 0);
+    }
+    const count = idx ? idx.count : pos.count;
+    for (let i = 0; i < count; i += 3) {
+      const a = (idx ? idx.getX(i) : i) + b.n, c = (idx ? idx.getX(i + 1) : i + 1) + b.n, d = (idx ? idx.getX(i + 2) : i + 2) + b.n;
+      if (flip) b.idx.push(a, d, c); else b.idx.push(a, c, d);
+    }
+    b.n += pos.count;
+  });
+  const old = root.children.slice();
+  for (const o of old) { root.remove(o); o.traverse((c) => { if (c.isMesh && c.geometry) c.geometry.dispose(); }); }
+  const out = [];
+  for (const b of groups.values()) {
+    const geo = new T.BufferGeometry();
+    geo.setAttribute('position', new T.Float32BufferAttribute(b.pos, 3));
+    geo.setAttribute('normal', new T.Float32BufferAttribute(b.nor, 3));
+    geo.setAttribute('uv', new T.Float32BufferAttribute(b.uv, 2));
+    geo.setIndex(new T.BufferAttribute(b.n > 65535 ? new Uint32Array(b.idx) : new Uint16Array(b.idx), 1));
+    geo.computeBoundingSphere();
+    const mesh = new T.Mesh(geo, b.mat);
+    mesh.castShadow = UP.tier.name !== 'low'; mesh.receiveShadow = false;
+    root.add(mesh); out.push(mesh);
+  }
+  return out;
+}
+
+function creatureAdd(c) { c.group.visible = false; G.scene.add(c.group); CRE.list.push(c); return c; }
+function freeObject(o) {
+  if (o.parent) o.parent.remove(o);
+  o.traverse((c) => { if (c.isMesh) { c.geometry && c.geometry.dispose(); const ms = Array.isArray(c.material) ? c.material : [c.material]; for (const mm of ms) mm && mm.dispose && mm.dispose(); } });
+}
+
+// ---------------------------------------------------------------- Yuki-onna
+async function loadYuki() {
+  const gltf = await loadGLB('./models/yuki-onna.glb'), group = gltf.scene;
+  group.name = 'violet-yuki-onna';
+  for (const mesh of weldMeshes(group)) {
+    const mat = mesh.material;
+    if (mat.transmission) {                    // the ice on her sleeves: clear glass costs a second pass of the whole scene; here it is pale and bright instead
+      mat.transmission = 0; mat.thickness = 0; mat.roughness = 0.08; mat.color.setRGB(0.72, 0.86, 1.0);
+      mat.emissive = new T.Color(0.10, 0.16, 0.28);
+    } else {
+      // she is seen by her own faint light: the storm leaves little of the moon's
+      mat.emissive = mat.color.clone().multiplyScalar(0.11); mat.emissive.b *= 1.25;
+    }
+    mat.envMapIntensity = 0.7; mat.needsUpdate = true;
+  }
+  // in the clearing by the storm stone, on the side the pass opens on, facing the stone: whoever lands there is looked at
+  const sd = Math.hypot(WORLD.snow.x, WORLD.snow.z), ax = WORLD.snow.x / sd, az = WORLD.snow.z / sd;
+  let stone = null; for (const p of G.world.perches) if (Math.hypot(p.x - WORLD.snow.x, p.z - WORLD.snow.z) < 70) stone = p;
+  const sx = stone ? stone.x : WORLD.snow.x - 30, sz = stone ? stone.z : WORLD.snow.z + 12;
+  const x = sx - ax * 7.5 + az * 2.2, z = sz - az * 7.5 - ax * 2.2;
+  group.position.set(x, landHeight(x, z) - 0.03, z);
+  group.rotation.y = Math.atan2(sx - x, sz - z);                      // the model faces +Z
+  CRE.yuki = creatureAdd({ name: 'yuki', group, see: 260, update: null });
+}
+
+// ---------------------------------------------------------------- Pink Smoke Fish
+async function loadFish() {
+  const gltf = await loadGLB('./models/pink-smoke-fish.glb'), rig = gltf.scene, P = CRE.P.fish;
+  // 63 skinned parts on one skeleton: weld them by material, keeping the skin
+  rig.updateMatrixWorld(true);
+  const groups = new Map(); let any = null;
+  rig.traverse((o) => {
+    if (!o.isSkinnedMesh) return;
+    any = any || o;
+    const g = o.geometry, pos = g.attributes.position, nor = g.attributes.normal, uv = g.attributes.uv, si = g.attributes.skinIndex, sw = g.attributes.skinWeight, idx = g.index;
+    let b = groups.get(o.material);
+    if (!b) { b = { pos: [], nor: [], uv: [], si: [], sw: [], idx: [], n: 0, mat: o.material, skeleton: o.skeleton, bind: o.bindMatrix, parent: o.parent }; groups.set(o.material, b); }
+    if (b.skeleton !== o.skeleton) { b.mixed = true; return; }
+    for (let i = 0; i < pos.count; i++) {
+      b.pos.push(pos.getX(i), pos.getY(i), pos.getZ(i)); b.nor.push(nor.getX(i), nor.getY(i), nor.getZ(i)); b.uv.push(uv ? uv.getX(i) : 0, uv ? uv.getY(i) : 0);
+      b.si.push(si.getX(i), si.getY(i), si.getZ(i), si.getW(i)); b.sw.push(sw.getX(i), sw.getY(i), sw.getZ(i), sw.getW(i));
+    }
+    const count = idx ? idx.count : pos.count;
+    for (let i = 0; i < count; i++) b.idx.push((idx ? idx.getX(i) : i) + b.n);
+    b.n += pos.count; o.userData.welded = true;
+  });
+  if (any) {
+    const SkinnedMesh = any.constructor, gone = [];
+    rig.traverse((o) => { if (o.isSkinnedMesh && o.userData.welded) gone.push(o); });
+    for (const b of groups.values()) {
+      if (b.mixed) continue;
+      const geo = new T.BufferGeometry();
+      geo.setAttribute('position', new T.Float32BufferAttribute(b.pos, 3));
+      geo.setAttribute('normal', new T.Float32BufferAttribute(b.nor, 3));
+      geo.setAttribute('uv', new T.Float32BufferAttribute(b.uv, 2));
+      geo.setAttribute('skinIndex', new T.BufferAttribute(new Uint16Array(b.si), 4));
+      geo.setAttribute('skinWeight', new T.Float32BufferAttribute(b.sw, 4));
+      geo.setIndex(new T.BufferAttribute(b.n > 65535 ? new Uint32Array(b.idx) : new Uint16Array(b.idx), 1));
+      const mesh = new SkinnedMesh(geo, b.mat);
+      mesh.frustumCulled = false; mesh.castShadow = false; mesh.receiveShadow = false;
+      b.parent.add(mesh); mesh.bind(b.skeleton, b.bind);
+    }
+    for (const o of gone) { o.parent.remove(o); o.geometry.dispose(); }
+  }
+  // Smoke at night. Two things keep it from vanishing: it carries a little light of its own, and wherever it is
+  // more than a trace it writes its depth, so the mist over the lake is laid behind it and not across it (the
+  // mist is added afterwards from the depth of each pixel, and plain see-through smoke has none of its own).
+  // The parts are drawn from the dense body outward, so the thin outer smoke never hides the body behind it.
+  const order = { SmokeBodyDense: 10, SmokeBody: 11, EyeSpot: 12, RibbonDeep: 13, RibbonRose: 14, RibbonPale: 15, SmokePuff: 16 };
+  rig.traverse((o) => {
+    if (!o.isMesh) return;
+    const mat = o.material;
+    mat.emissive = new T.Color(0.55, 0.22, 0.36); mat.emissiveMap = mat.map || null; mat.emissiveIntensity = 0.5;
+    mat.transparent = true; mat.depthWrite = true; mat.alphaTest = 0.07; mat.needsUpdate = true;
+    o.renderOrder = order[mat.name] || 17;
+  });
+  const group = new T.Group(); group.name = 'violet-smoke-fish'; group.add(rig); group.scale.setScalar(P.scale);
+  const mixer = new T.AnimationMixer(rig);
+  for (const clip of gltf.animations) mixer.clipAction(clip).play();          // its own five-second glide, looping
+  const isle = WORLD.isles[0];
+  const c = { name: 'fish', group, see: 420, mixer, a: Math.random() * TAU };
+  c.update = (dt, t) => {
+    mixer.update(dt);
+    c.a += (P.speed / P.radius) * dt;                                          // round the island, the way the hands of a clock do not
+    const r = P.radius + 9 * Math.sin(c.a * 3.0), x = isle[0] + Math.sin(c.a) * r, z = isle[1] + Math.cos(c.a) * r;
+    const heading = c.a + Math.PI / 2 + Math.atan2(27 * Math.cos(c.a * 3.0), r);
+    group.position.set(x, WORLD.water + P.height + 1.6 * Math.sin(t * 0.37), z);
+    group.rotation.set(0, heading + Math.PI / 2, 0.06 * Math.sin(t * 0.5));    // the model's nose points down its own −X
+  };
+  CRE.fish = creatureAdd(c);
+}
+
+// ---------------------------------------------------------------- Shard Swarm
+async function loadSwarm() {
+  const [one, many] = await Promise.all([loadGLB('./models/shard-single.glb'), loadGLB('./models/shard-swarm.glb')]), P = CRE.P.swarm;
+  let needle = null; one.scene.traverse((o) => { if (o.isMesh && !needle) needle = o; });
+  if (!needle) throw new Error('no needle in shard-single.glb');
+  // each needle's own path through the fifteen seconds: where it is and how it is turned, 24 times a second
+  const shards = [];
+  for (const clip of many.animations) {
+    let pos = null, rot = null;
+    for (const tr of clip.tracks) { if (/\.position$/.test(tr.name)) pos = tr; else if (/\.quaternion$/.test(tr.name)) rot = tr; }
+    if (!pos || !rot) continue;
+    const node = many.scene.getObjectByName(pos.name.replace(/\.position$/, ''));
+    shards.push({ times: pos.times, pos: pos.values, rot: rot.values, scale: node ? node.scale.clone() : new T.Vector3(1, 1, 1) });
+  }
+  if (!shards.length) throw new Error('no needle paths in shard-swarm.glb');
+  const mat = needle.material; mat.envMapIntensity = 1.5;
+  const mesh = new T.InstancedMesh(needle.geometry, mat, shards.length);
+  mesh.frustumCulled = false; mesh.castShadow = UP.tier.name !== 'low'; mesh.receiveShadow = false;
+  const group = new T.Group(); group.name = 'violet-shard-swarm'; group.add(mesh);
+  const dur = shards[0].times[shards[0].times.length - 1], t0 = shards[0].times[0];
+  const m4 = new T.Matrix4(), p = new T.Vector3(), q = new T.Quaternion(), q1 = new T.Quaternion();
+  const c = { name: 'swarm', group, see: 460, a: Math.random() * TAU, count: shards.length, duration: dur };
+  c.update = (dt, t) => {
+    // the swarm as a whole drifts round its patch of moor
+    c.a += (P.speed / P.radius) * dt;
+    const x = P.x + Math.sin(c.a) * P.radius, z = P.z + Math.cos(c.a) * P.radius;
+    group.position.set(x, damp(group.position.y || landHeight(x, z) + P.lift, landHeight(x, z) + P.lift, 1.5, dt), z);
+    group.rotation.y = c.a + Math.PI / 2;
+    // and every needle keeps its place in the shape of the moment
+    const at = t0 + (t % (dur - t0));
+    for (let i = 0; i < shards.length; i++) {
+      const s = shards[i], n = s.times.length;
+      let k = Math.min(n - 2, Math.max(0, Math.floor(((at - s.times[0]) / (s.times[n - 1] - s.times[0])) * (n - 1))));
+      while (k < n - 2 && s.times[k + 1] < at) k++;
+      while (k > 0 && s.times[k] > at) k--;
+      const u = clamp01((at - s.times[k]) / Math.max(1e-6, s.times[k + 1] - s.times[k])), a = k * 3, b = a + 3, qa = k * 4, qb = qa + 4;
+      p.set(lerp(s.pos[a], s.pos[b], u), lerp(s.pos[a + 1], s.pos[b + 1], u), lerp(s.pos[a + 2], s.pos[b + 2], u));
+      q.set(s.rot[qa], s.rot[qa + 1], s.rot[qa + 2], s.rot[qa + 3]); q1.set(s.rot[qb], s.rot[qb + 1], s.rot[qb + 2], s.rot[qb + 3]); q.slerp(q1, u);
+      m4.compose(p, q, s.scale); mesh.setMatrixAt(i, m4);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+  };
+  CRE.swarm = creatureAdd(c);
+}
+
+// ---------------------------------------------------------------- Ink Shapeshifter
+// One pool of ink, five forms. It lies dormant as the pool; when she comes near it rises into a form,
+// holds it a while, and melts into the next. Each change is one of the twenty transition files, which
+// hold the form it leaves, the form it becomes and the ink between; the form left standing at the end
+// of one is the form the next begins with.
+async function loadInk() {
+  const P = CRE.P.ink, group = new T.Group(); group.name = 'violet-ink';
+  group.position.set(P.x, landHeight(P.x, P.z) + 0.04, P.z);
+  group.rotation.y = Math.atan2(-P.x, -P.z);                                   // turned toward the stones
+  const c = { name: 'ink', group, see: 460, form: 'puddle', next: null, body: null, mixer: null, playing: 0, hold: 3, loading: false, changes: 0 };
+  // Ink is black. The files give it a full white sheen, which this renderer turns into a pale bloom over the whole
+  // surface under the moon; a trace of it is enough to catch the light along an edge.
+  const tune = (scene) => scene.traverse((o) => { if (o.isMesh && o.material && o.material.sheen) { o.material.sheen = 0.05; o.material.envMapIntensity = 0.85; o.material.needsUpdate = true; } });
+  const show = (scene, keep) => {                                              // put a loaded file in the pool's place, welded
+    tune(scene);
+    for (const root of scene.children.slice()) if (root.children.length) weldMeshes(root);
+    if (c.body) freeObject(c.body);
+    c.body = scene; group.add(scene);
+    if (keep) for (const root of scene.children) root.visible = root === keep;
+  };
+  const first = await loadGLB('./models/shapeshifter/forms/puddle.glb');
+  tune(first.scene); weldMeshes(first.scene);
+  c.body = first.scene; group.add(first.scene);
+
+  c.change = (to) => {
+    if (c.loading || c.playing > 0 || to === c.form) return false;
+    c.loading = true; c.next = to;
+    loadGLB('./models/shapeshifter/transitions/' + c.form + '_to_' + to + '.glb').then((g) => {
+      show(g.scene, null);
+      c.mixer = new T.AnimationMixer(g.scene);
+      let longest = 0;
+      for (const clip of g.animations) { const a = c.mixer.clipAction(clip); a.setLoop(2200 /* once */, 1); a.clampWhenFinished = true; a.play(); longest = Math.max(longest, clip.duration); }
+      c.playing = longest; c.rising = g.scene.children.find((r) => r.name.toLowerCase() === 'ink' + to) || null;
+      c.loading = false;
+    }).catch((e) => {
+      // without the transition, take the form itself
+      warn('ink transition not loaded', e);
+      loadGLB('./models/shapeshifter/forms/' + to + '.glb').then((g) => { tune(g.scene); weldMeshes(g.scene); if (c.body) freeObject(c.body); c.body = g.scene; group.add(g.scene); c.form = to; c.mixer = null; c.loading = false; c.hold = lerp(P.hold[0], P.hold[1], Math.random()); })
+        .catch((e2) => { warn('ink form not loaded', e2); c.loading = false; c.hold = 20; });
+    });
+    return true;
+  };
+  c.update = (dt, t) => {
+    const f = G.flight, d = Math.hypot(f.position.x - P.x, f.position.z - P.z);
+    if (c.playing > 0) {
+      c.mixer.update(dt); c.playing -= dt;
+      if (c.playing <= 0) {                                                    // the change is done: only the new form is left standing
+        c.form = c.next; c.changes++;
+        if (c.rising) for (const root of c.body.children.slice()) if (root !== c.rising) freeObject(root);
+        c.hold = lerp(P.hold[0], P.hold[1], Math.random());
+      }
+      return;
+    }
+    if (c.loading) return;
+    c.hold -= dt;
+    if (c.form === 'puddle') { if (d < P.wake && c.hold <= 0) c.change(INK_FORMS[Math.floor(Math.random() * INK_FORMS.length)]); return; }
+    // awake: it turns, slowly, to keep her in front of it
+    group.rotation.y = dampAngle(group.rotation.y, Math.atan2(f.position.x - P.x, f.position.z - P.z) + (c.form === 'cat' || c.form === 'whale' ? Math.PI / 2 : 0), 0.5, dt);
+    if (c.hold > 0) return;
+    if (d > P.sleep) c.change('puddle');
+    else { const others = INK_FORMS.filter((n) => n !== c.form); c.change(others[Math.floor(Math.random() * others.length)]); }
+  };
+  CRE.ink = creatureAdd(c);
+}
+
+function updateCreatures(dt) {
+  if (!CRE.list.length) return;
+  const cam = G.camera.position, t = UP.clock;
+  for (const c of CRE.list) {
+    const d = Math.hypot(cam.x - c.group.position.x, cam.z - c.group.position.z);
+    if (c.update) { try { c.update(dt, t); } catch (e) { warn('creature ' + c.name, e); c.update = null; } }
+    c.group.visible = d < Math.min(c.see, CRE.P.see);
+  }
+}
+
+// ============================================================================
 // 70 post — what happens to the picture after the scene is drawn.
 //
 // Stock chain: scene → bloom → a grade pass that blurred the edges of the frame
@@ -4451,7 +4750,7 @@ function setupDebug() {
   const g = G;
   const api = {
     version: UP.version,
-    params: { BIRD, BP, FLAP, FLY, FP, CAM, AP, AUD, SKY, LAND, LP, POST, GOV, UP, FOE, AIM, SUM, DRG, STORM },
+    params: { BIRD, BP, FLAP, FLY, FP, CAM, AP, AUD, SKY, LAND, LP, POST, GOV, UP, FOE, AIM, SUM, DRG, STORM, CRE },
     game: g, worldCheck, landHeight, snowAt, world: WORLD,
     // put the camera anywhere (null to give it back)
     photo(pos, look) { g.photo = pos ? { pos: new T.Vector3(pos[0], pos[1], pos[2]), look: new T.Vector3(look[0], look[1], look[2]) } : null; },

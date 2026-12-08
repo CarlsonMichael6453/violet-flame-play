@@ -16,6 +16,8 @@ This repo holds the built game only; the source project is not here.
   passes. It attaches to the running game from outside. Its header comment explains
   how, section by section.
 - `models/dragon.glb` — the dragon sculpture the add-on animates.
+- `models/yuki-onna.glb`, `models/pink-smoke-fish.glb`, `models/shard-swarm.glb`,
+  `models/shard-single.glb`, `models/shapeshifter/` — the bundle creatures above.
 
 ### The wider moor (December 2026, second update)
 
@@ -39,6 +41,29 @@ graphics card draws from two maps baked from the same function at start-up.
   for it, and the camera follows the summon in and returns.
 - **The dragon**: `models/dragon.glb` is a static sculpture with no skeleton. The
   add-on gives it a spine in code (section 49) and it roams the moor round the stones.
+
+### The creatures from the transfer bundle (December 2026, third update)
+
+Four more models live on the moor. The add-on loads them with the game's own glTF
+loader after the game has started (section 64), so they do not slow the start, and
+each is drawn only from near enough to be seen.
+
+- **Yuki-onna** (`models/yuki-onna.glb`) stands in the snow by the stone in the storm
+  basin, facing whoever lands there. Her 266 parts are welded into 8 meshes.
+- **Pink Smoke Fish** (`models/pink-smoke-fish.glb`) glides round the largest island
+  of the lake, playing its own five-second glide. It is drawn 2.2 times its file
+  size, glows a little, and writes its depth where the smoke is dense so the lake
+  mist lies behind it instead of across it.
+- **Shard Swarm** (`models/shard-swarm.glb` for the hundred paths,
+  `models/shard-single.glb` for the needle) drifts over the moor south-east of the
+  stones, running through its shapes as one instanced mesh.
+- **Ink Shapeshifter** (`models/shapeshifter/`) is a pool of ink north-west of the
+  stones. It wakes when she comes within about 95 m, rises into the horse, bird,
+  whale or cat, holds each form for 11 to 18 seconds, and goes back to the pool
+  when she leaves. Each change plays one of the twenty transition files; the form
+  files are the starting pool and the fallback if a transition will not load.
+
+The Mirror Wyrm in the bundle is the same file as `models/dragon.glb`.
 
 ### Steering
 
