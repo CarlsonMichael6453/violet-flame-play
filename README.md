@@ -41,6 +41,7 @@ graphics card draws from two maps baked from the same function at start-up.
   for it, and the camera follows the summon in and returns.
 - **The dragon**: `models/dragon.glb` is a static sculpture with no skeleton. The
   add-on gives it a spine in code (section 49) and it roams the moor round the stones.
+  It has since become the mirror wyrm (below).
 
 ### The creatures from the transfer bundle (December 2026, third update)
 
@@ -64,6 +65,48 @@ each is drawn only from near enough to be seen.
   files are the starting pool and the fallback if a transition will not load.
 
 The Mirror Wyrm in the bundle is the same file as `models/dragon.glb`.
+
+### The mirror wyrm (December 2026, fourth update)
+
+The dragon is now a mirror wyrm three times its first size: about 110 m from tail to
+head, a long snake of 528 triangular mirror panes held in a lattice of lead (section
+49). Every pane is a shard of its own, so parts of it can leave the body and come back.
+
+- **How it behaves.** It winds round the stones as a snake does. When Shion flies
+  within about 260 m it hunts her: it keeps 55 to 100 m away, circles, rears its neck
+  toward her height and fights. Within about 80 m of the first stone (the violet
+  light) it leaves her alone.
+- **Its moves** (section 49b). It never uses the same move twice running.
+  - *Lances*: fourteen sharp panes from its neck fan out over its head and are thrown
+    at her one after another. They stick in the ground, then fly home.
+  - *Rose wheels*: three wheels of tail panes spin up like rose windows and fly out
+    through her path and back, like boomerangs.
+  - *Dragonflies*: the fin panes become up to twenty glass dragonflies that circle her
+    and dart in.
+  - *Mirror cage*: three hundred body panes form a sphere round her, close in, hold
+    her for a moment and burst.
+  - *The great glass bird*: the whole wyrm becomes a mirror raven about 90 m across,
+    circles her and dives.
+  - *The glass sword*: the whole wyrm becomes a sword 100 m long that stands, rings,
+    lies flat at her height and sweeps through, then plunges into the ground and
+    shatters.
+
+  The two whole-body moves come only when it is whole, and at most once every 26 s.
+- **Blows** do no damage; there is no health. A blow knocks her off her line, costs
+  her speed and shakes the camera, and for 0.9 s nothing can hit her again.
+- **Fighting back.** Aim (F) locks on to it from nearly twice as far as to a crawler.
+  Each summon that reaches it knocks out the panes round the strike. Six strikes
+  within 25 s shatter it: every pane falls and lies in the grass, and after about
+  six seconds the glass flies back together.
+- **Sound.** Each move has its own glass voice (rings, chimes, whirring, a chord as the
+  cage seals), made in code like the wingbeats, and it fades with distance.
+- **Drawing.** The panes are one instanced mesh moved on the processor; the lattice is
+  one skinned mesh on 53 spine bones. Moving all of it took under 1 ms a frame on
+  average on the test machine, with peaks of 2 to 3 ms while the whole body changes
+  shape; a phone will take longer.
+- **Testing.** In the browser console, `__violet.up.wyrm('lances')` forces a move
+  (`wheels`, `dragonflies`, `cage`, `bird`, `sword`, or `shatter`), and
+  `__violet.up.wyrmInfo()` reports where the panes are.
 
 ### Steering
 

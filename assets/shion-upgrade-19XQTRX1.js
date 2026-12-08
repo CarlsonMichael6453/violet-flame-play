@@ -35,7 +35,8 @@
  *   44 foes      the roach-centipedes: built, moved and drawn
  *   46 aim       lock-on and the over-the-shoulder aim view
  *   48 summon    the leap, the strike, and the camera that follows it
- *   49 dragon    the mirror serpent: a spine for the sculpture, and its travel
+ *   49 dragon    the mirror wyrm: a spine for the sculpture, its panes as shards, its travel, being struck
+ *   49b wyrm     what the wyrm does with its glass: lances, wheels, dragonflies, the cage, the bird, the sword
  *   50 sky       sky dome, moon, clouds, image-based light
  *   58 world     the shape of the land (one function, in JavaScript and GLSL) and its baked maps
  *   60 land      terrain, stones, rocks, grass, reeds, water, the light over the first stone
@@ -51,7 +52,7 @@ let G = null;     // the game object
 let CTX = null;   // everything the bundle handed over
 
 const UP = {
-  version: '2026-12-08.2',
+  version: '2026-12-08.3',
   active: false,
   tier: null,
   errors: [],
@@ -269,6 +270,10 @@ function setupFrameHooks() {
   const stockFrame = g.frame;
   g.frame = function (now) {
     if (UP.timeScale !== 1) this.last = now - (now - this.last) * UP.timeScale;   // debug slow-motion
+    // The stock clock caps a frame's time from above only. A frame stamp earlier than `last` (a stamp
+    // taken before a long task that then set `last` from performance.now()) gave a negative time step,
+    // which runs every damped value backward and can throw her hundreds of metres. Never less than 1 ms.
+    else if (!(now - this.last >= 1)) this.last = now - 1;
     stockFrame.call(this, now);
   };
   // Per-frame systems ride on world.update: the game calls it once a frame,
@@ -831,6 +836,7 @@ const FLY = {
   yawRate: 0, rollRate: 0, pitchRate: 0,
   aoa: 0, strokePitch: 0, gustRoll: 0, gustPitch: 0,
   autoFlapUntil: 0, avoid: 0, wasTucked: false,
+  kv: null, knockUntil: 0, kroll: 0,   // a blow: the push it gave her, when she can be struck again, the roll it left
   land0: null, touched: false, pushed: false,
   events: [],            // recent talon / wing-flare sounds (debug)
 };
@@ -937,7 +943,8 @@ function flyUpdate(dt, input) {
   // ------------------------------------------------ roll
   const otherYawRate = (wrapPi(f.yaw - yaw0) - steerYaw) / Math.max(dt, 1e-4);      // mouse + edge pull
   const stormRoll = stormFlight(f, dt, now);                                        // a gust has her by one wing
-  const rollTarget = clamp(-steer * FP.bankMax - otherYawRate * 0.48 + stormRoll, -1.05, 1.05);
+  FLY.kroll = damp(FLY.kroll, 0, 2.2, dt);
+  const rollTarget = clamp(-steer * FP.bankMax - otherYawRate * 0.48 + stormRoll + FLY.kroll, -1.05, 1.05);
   f.roll = damp(f.roll, rollTarget, K.bankLerp * FP.rollRateScale, dt);
   const bankLoad = 1 / Math.cos(Math.min(Math.abs(f.roll), 1.1)) - 1;               // 0 level … ~1.2 at 63°
 
@@ -975,6 +982,7 @@ function flyUpdate(dt, input) {
   f.forward.set(0, 0, 1).applyQuaternion(f.quaternion);
   f.position.addScaledVector(f.forward, f.speed * dt);
   f.position.y += FLY.vs * dt;
+  if (FLY.kv && FLY.kv.lengthSq() > 1e-4) { f.position.addScaledVector(FLY.kv, dt); FLY.kv.multiplyScalar(Math.exp(-dt * 2.4)); }
 
   // ------------------------------------------------ the stock safety nets, kept as they were
   if (f.position.y < floorAhead) {
@@ -1001,6 +1009,23 @@ function flyUpdate(dt, input) {
   const gq = gt * (1 + 2.2 * STORM.at);                                             // the storm's air is quicker as well as rougher
   FLY.gustRoll = (vnoise2(gq * 1.3, 7.7, 5) - 0.5) * 0.07 * gustK;
   FLY.gustPitch = (vnoise2(gq * 1.1, 1.9, 9) - 0.5) * 0.035 * gustK;
+}
+
+// Something struck her: she is thrown off her line along (dx, dy, dz), rolled and slowed, and a moment
+// later has the air again. s is how hard, 0 … 1. She cannot be struck again for a short while.
+function knockBird(dx, dy, dz, s) {
+  const f = G.flight;
+  if (!f || f.mode !== 'flying' || UP.clock < FLY.knockUntil) return false;
+  if (!FLY.kv) FLY.kv = new T.Vector3();
+  FLY.knockUntil = UP.clock + 0.9;
+  const l = Math.hypot(dx, dy, dz) || 1, k = 8 + 10 * s;
+  FLY.kv.set(dx / l * k, dy / l * k + 2.5 * s, dz / l * k);
+  const side = Math.random() < 0.5 ? -1 : 1;
+  FLY.kroll = side * (0.5 + 0.6 * s); f.roll = clamp(f.roll + side * 0.45 * s, -1.2, 1.2);
+  f.yaw += (Math.random() - 0.5) * 0.7 * s;
+  f.speed = Math.max(f.speed * (1 - 0.3 * s), 6);
+  CAM.shake = Math.max(CAM.shake, 0.35 + 0.65 * s);
+  return true;
 }
 
 // Take-off: the clip's own root motion (scaled to her new size) plus the stock
@@ -1113,7 +1138,7 @@ function setupControls() {
 // ============================================================================
 
 const CAM = {
-  fovBase: 50, fov: 50, kick: 0, kickOut: 0,
+  fovBase: 50, fov: 50, kick: 0, kickOut: 0, shake: 0,
   P: {
     dist: 3.15, distPerSpeed: 0.03, height: 1.02,
     lead: 0.68,              // share of the follow lag that is compensated
@@ -1197,6 +1222,12 @@ function cameraPost(chase, dt, flight) {
   cam.rotateX((vnoise2(t * 0.31, 0.5, 21) - 0.5) * 2 * a);
   cam.rotateY((vnoise2(t * 0.27, 4.5, 22) - 0.5) * 2 * a);
   cam.rotateZ((vnoise2(t * 0.19, 8.5, 23) - 0.5) * a);
+  // a blow shakes the lens, and the shake dies away
+  if (CAM.shake > 0.002) {
+    CAM.shake = damp(CAM.shake, 0, 3.4, dt);
+    const k = CAM.shake * 0.05;
+    cam.rotateX((Math.random() - 0.5) * k); cam.rotateY((Math.random() - 0.5) * k); cam.rotateZ((Math.random() - 0.5) * k * 1.5);
+  }
 }
 
 // ============================================================================
@@ -1242,7 +1273,7 @@ const AP = {
   breath: 0.03,
   reverb: 0.12,
   wind: 1.0,
-  hiss: 0.07, strike: 0.5, crack: 1.4, squelch: 1.6, screech: 0.2, lock: 0.14, storm: 0.5,     // summons, foes, the aim tick
+  hiss: 0.07, strike: 0.5, crack: 1.4, squelch: 1.6, screech: 0.2, lock: 0.14, storm: 0.5, glass: 0.5,     // summons, foes, the aim tick
   limAt: -6,               // limiter threshold, dB
   limiter: 1,              // 0 switches the limiter off (measurement only)
 };
@@ -1504,6 +1535,12 @@ function audioHiss(delay, dur, s, pan) { flyEvent('hiss', s, { delay, dur, pan }
 function audioStrike(kind, s) { flyEvent('strike', s, { of: kind }); const t = audioAt(); if (t >= 0) playStrike(AUD.kit, t, s, kind); }
 function audioFoeDeath(s) { flyEvent('death', s); const t = audioAt(); if (t >= 0 && s > 0.02) playFoeDeath(AUD.kit, t + 0.02, s); }
 function audioLock() { flyEvent('lock', 1); const t = audioAt(); if (t >= 0) playLock(AUD.kit, t); }
+function audioGlass(kind, s, o) {
+  o = o || {};
+  flyEvent('glass', s, { g: kind, pan: o.pan || 0, dur: o.dur, delay: o.delay || 0, n: o.n, f0: o.f0, f1: o.f1 });
+  const t = audioAt();
+  if (t >= 0 && s > 0.01) playGlass(AUD.kit, t + (o.delay || 0), kind, s, o);
+}
 function panned(kit, node, pan) {
   if (!pan || !kit.ctx.createStereoPanner) { node.connect(kit.bus); return; }
   const p = kit.ctx.createStereoPanner(); p.pan.value = clamp(pan, -1, 1); node.connect(p); p.connect(kit.bus);
@@ -1591,6 +1628,145 @@ function playFoeDeath(kit, t0, s) {
     g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(AP.screech * s, t + 0.012); g.gain.setTargetAtTime(0.0001, t + 0.05, 0.13);
     o.connect(bp); bp.connect(g); g.connect(out); g.connect(kit.reverbIn);
     o.start(t); vib.start(t); o.stop(t + 0.8); vib.stop(t + 0.8);
+  }
+}
+
+// ---------------------------------------------------------------- glass: the mirror wyrm
+// A struck pane rings with a few inharmonic partials (a free plate: about 1 : 2.41 : 4.07 : 6.2) that die
+// away at different rates. Everything the wyrm does is built from that ring, from noise shaped as wind,
+// and from a short low knock for weight (kept above 100 Hz: a phone gives back nothing lower).
+const GLASS_PARTS = [[1, 1, 1], [2.41, 0.55, 0.62], [4.07, 0.3, 0.42], [6.2, 0.16, 0.3]];
+function glassPing(kit, out, t, f, a, dec, parts) {
+  const ctx = kit.ctx;
+  for (let i = 0; i < parts; i++) {
+    const [r, g, d] = GLASS_PARTS[i], fr = f * r;
+    if (fr > 14000) break;
+    const o = ctx.createOscillator(), gg = ctx.createGain();
+    o.type = 'sine'; o.frequency.value = fr;
+    gg.gain.setValueAtTime(0, t); gg.gain.linearRampToValueAtTime(a * g, t + 0.0015); gg.gain.setTargetAtTime(0, t + 0.002, dec * d);
+    o.connect(gg); gg.connect(out); o.start(t); o.stop(t + dec * d * 7 + 0.05);
+  }
+}
+// noise through one filter whose frequency glides from fa to fb, swelling to `peak` at `at` of the way
+function glassAir(kit, out, t, dur, type, fa, fb, q, peak, at) {
+  const ctx = kit.ctx, src = noiseSource(kit, type === 'lowpass' ? 'pink' : 'white', t, dur + 0.05), f = ctx.createBiquadFilter(), g = ctx.createGain();
+  f.type = type; f.Q.value = q; f.frequency.setValueAtTime(fa, t); f.frequency.exponentialRampToValueAtTime(Math.max(30, fb), t + dur);
+  g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(peak, t + Math.max(0.004, dur * at)); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  src.connect(f); f.connect(g); g.connect(out);
+}
+// a short pitched knock: a sine falling from f0 to f1
+function glassKnock(kit, out, t, f0, f1, dur, a) {
+  const ctx = kit.ctx, o = ctx.createOscillator(), g = ctx.createGain();
+  o.type = 'sine'; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(a, t + 0.004); g.gain.setTargetAtTime(0, t + 0.01, dur * 0.35);
+  o.connect(g); g.connect(out); o.start(t); o.stop(t + dur * 2 + 0.05);
+}
+// a chord of pure tones swelling and rising, as of wet fingers on glass rims
+function glassChord(kit, out, t, dur, freqs, rise, a) {
+  const ctx = kit.ctx;
+  for (const f of freqs) for (const det of [0, 1.7]) {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = 'sine'; o.frequency.setValueAtTime(f + det, t); o.frequency.exponentialRampToValueAtTime((f + det) * rise, t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(a, t + dur * 0.85); g.gain.exponentialRampToValueAtTime(0.0001, t + dur + 0.25);
+    o.connect(g); g.connect(out); o.start(t); o.stop(t + dur + 0.3);
+  }
+}
+// noise beaten by a low-frequency wave: a spinning wheel, beating wings
+function glassBeat(kit, out, t, dur, fc, q, r0, r1, a) {
+  const ctx = kit.ctx, src = noiseSource(kit, 'white', t, dur + 0.05), f = ctx.createBiquadFilter(), am = ctx.createGain(), lfo = ctx.createOscillator(), depth = ctx.createGain(), g = ctx.createGain();
+  f.type = 'bandpass'; f.frequency.value = fc; f.Q.value = q;
+  lfo.frequency.setValueAtTime(r0, t); lfo.frequency.linearRampToValueAtTime(r1, t + dur); depth.gain.value = 0.45; am.gain.value = 0.55;
+  lfo.connect(depth); depth.connect(am.gain); lfo.start(t); lfo.stop(t + dur + 0.05);
+  g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(a, t + Math.min(0.6, dur * 0.3)); g.gain.setValueAtTime(a, t + dur * 0.75); g.gain.linearRampToValueAtTime(0.0001, t + dur);
+  src.connect(f); f.connect(am); am.connect(g); g.connect(out);
+}
+
+function playGlass(kit, t0, kind, s, o) {
+  const ctx = kit.ctx, A = AP.glass * s, R = Math.random, dur = o.dur || 1, out = ctx.createGain();
+  panned(kit, out, o.pan || 0);
+  const ping = (t, f, a, dec, parts) => glassPing(kit, out, t, f, a, dec, parts || 2);
+  switch (kind) {
+    case 'ping': ping(t0, 2200 + R() * 2600, 0.12 * A, 0.22, 2); break;
+    case 'peel': {                     // panes working loose from the lattice
+      const n = Math.min(14, Math.max(4, o.n || 8));
+      for (let i = 0; i < n; i++) ping(t0 + i * 0.05 + R() * 0.03, 1700 + R() * 2800, 0.16 * A, 0.35, 3);
+      glassAir(kit, out, t0, 0.45, 'bandpass', 1500, 900, 2, 0.2 * A, 0.2);
+      break;
+    }
+    case 'notice': {                   // it has seen her: a rising call of glass, and a groan in the lattice
+      [1480, 1860, 2350, 2960, 3720].forEach((f, i) => ping(t0 + i * 0.09, f, 0.24 * A, 0.7, 3));
+      const g = ctx.createOscillator(), vib = ctx.createOscillator(), vd = ctx.createGain(), bp = ctx.createBiquadFilter(), gg = ctx.createGain();
+      g.type = 'sawtooth'; g.frequency.setValueAtTime(230, t0); g.frequency.exponentialRampToValueAtTime(330, t0 + 1.1);
+      vib.frequency.value = 5.5; vd.gain.value = 6; vib.connect(vd); vd.connect(g.frequency);
+      bp.type = 'bandpass'; bp.frequency.value = 650; bp.Q.value = 1.6;
+      gg.gain.setValueAtTime(0.0001, t0); gg.gain.linearRampToValueAtTime(0.18 * A, t0 + 0.25); gg.gain.setTargetAtTime(0.0001, t0 + 0.7, 0.18);
+      g.connect(bp); bp.connect(gg); gg.connect(out); g.start(t0); vib.start(t0); g.stop(t0 + 1.4); vib.stop(t0 + 1.4);
+      glassKnock(kit, out, t0, 150, 105, 0.35, 0.25 * A);
+      break;
+    }
+    case 'whoosh': glassAir(kit, out, t0, dur, 'bandpass', o.f0 || 2400, o.f1 || 800, 1.3, 0.5 * A, 0.35); break;
+    case 'zip': glassAir(kit, out, t0, 0.32, 'bandpass', 3400, 1300, 2, 0.3 * A, 0.3); break;
+    case 'thunk': {                    // a lance into the ground
+      glassKnock(kit, out, t0, 190, 105, 0.3, 0.6 * A);
+      glassAir(kit, out, t0, 0.18, 'lowpass', 900, 300, 0.8, 0.45 * A, 0.05);
+      ping(t0 + 0.01, 2600, 0.14 * A, 0.3, 2); ping(t0 + 0.03, 3300, 0.1 * A, 0.25, 2);
+      break;
+    }
+    case 'whirr': glassBeat(kit, out, t0, dur, 1100, 2.5, 7, 16, 0.3 * A); break;
+    case 'flutter': glassBeat(kit, out, t0, dur, 3000, 1.8, 34, 30, 0.13 * A); break;
+    case 'clatter': for (let i = 0; i < 8; i++) ping(t0 + R() * 0.5, 2000 + R() * 3000, 0.1 * A, 0.2, 2); break;
+    case 'close': {                    // the cage closing: a chord on glass rims, rising, and the panes chiming in faster
+      glassChord(kit, out, t0, dur, [520, 780, 1040, 1300], 1.6, 0.05 * A);
+      for (let i = 0; i < 18; i++) { const u = i / 18; ping(t0 + dur * Math.sqrt(u), 2000 + 2400 * u + R() * 400, 0.08 * A, 0.3, 2); }
+      break;
+    }
+    case 'seal': glassKnock(kit, out, t0, 170, 110, 0.4, 0.6 * A); glassAir(kit, out, t0, 0.15, 'lowpass', 800, 300, 0.7, 0.4 * A, 0.05); [1320, 1980, 2640].forEach((f) => ping(t0 + 0.01, f, 0.22 * A, 1.0, 3)); break;
+    case 'crash': {                    // a great deal of glass breaking at once
+      glassAir(kit, out, t0, 0.45, 'highpass', 1800, 1200, 0.7, 0.8 * A, 0.01);
+      glassKnock(kit, out, t0, 180, 100, 0.5, 0.8 * A);
+      for (let i = 0; i < 26; i++) { const u = i / 26; ping(t0 + u * u * 0.9 + R() * 0.03, 1600 + R() * 4400, (0.22 - 0.16 * u) * A, 0.25 + 0.35 * R(), 2); }
+      break;
+    }
+    case 'rain': for (let i = 0; i < 30; i++) ping(t0 + R() * dur, 1800 + R() * 4200, (0.06 + 0.06 * R()) * A, 0.15 + 0.15 * R(), 2); break;
+    case 'hit': {                      // glass striking her
+      glassAir(kit, out, t0, 0.06, 'highpass', 3500, 2500, 0.7, 0.9 * A, 0.01);
+      for (let i = 0; i < 10; i++) ping(t0 + R() * 0.3, 1800 + R() * 3600, 0.2 * A, 0.3, 2);
+      glassKnock(kit, out, t0, 240, 120, 0.18, 0.7 * A);
+      break;
+    }
+    case 'crack': {                    // a summon striking the wyrm
+      glassAir(kit, out, t0, 0.05, 'highpass', 4000, 3000, 0.7, 0.8 * A, 0.01);
+      for (let i = 0; i < 12; i++) ping(t0 + R() * 0.35, 1500 + R() * 3800, 0.18 * A, 0.4, 2);
+      glassAir(kit, out, t0 + 0.02, 0.4, 'bandpass', 1200, 700, 2, 0.25 * A, 0.15);
+      break;
+    }
+    case 'gather': {                   // the whole wyrm lifting into another shape
+      glassChord(kit, out, t0, dur, [390, 585, 780], 1.5, 0.05 * A);
+      for (let i = 0; i < 24; i++) { const u = i / 24; ping(t0 + dur * (1 - (1 - u) * (1 - u)), 1700 + 2600 * u + R() * 300, 0.09 * A, 0.4, 2); }
+      break;
+    }
+    case 'wing': glassAir(kit, out, t0, 0.5, 'lowpass', 400, 1700, 0.9, 0.45 * A, 0.6); glassAir(kit, out, t0 + 0.45, 0.6, 'lowpass', 1700, 350, 0.9, 0.3 * A, 0.1); for (let i = 0; i < 3; i++) ping(t0 + 0.3 + R() * 0.3, 2500 + R() * 2000, 0.06 * A, 0.3, 2); break;
+    case 'dive': {
+      const w = ctx.createOscillator(), g = ctx.createGain();
+      w.type = 'sine'; w.frequency.setValueAtTime(800, t0); w.frequency.exponentialRampToValueAtTime(2100, t0 + dur);
+      g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.1 * A, t0 + dur * 0.8); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur + 0.2);
+      w.connect(g); g.connect(out); w.start(t0); w.stop(t0 + dur + 0.3);
+      glassAir(kit, out, t0, dur, 'bandpass', 1200, 2600, 2, 0.35 * A, 0.85);
+      break;
+    }
+    case 'sing': {                     // the sword: a glass rim stroked until it sings
+      const f = 540;
+      for (const [r, a] of [[1, 0.16], [2, 0.05], [3, 0.02]]) {
+        const w = ctx.createOscillator(), trem = ctx.createOscillator(), td = ctx.createGain(), am = ctx.createGain(), g = ctx.createGain();
+        w.type = 'sine'; w.frequency.setValueAtTime(f * r, t0); w.frequency.linearRampToValueAtTime(f * r * 1.05, t0 + dur);
+        trem.frequency.value = 5.5; td.gain.value = 0.25; am.gain.value = 0.75; trem.connect(td); td.connect(am.gain);
+        g.gain.setValueAtTime(0.0001, t0); g.gain.linearRampToValueAtTime(a * A, t0 + 0.7); g.gain.setValueAtTime(a * A, t0 + dur - 0.3); g.gain.linearRampToValueAtTime(0.0001, t0 + dur);
+        w.connect(am); am.connect(g); g.connect(out); w.start(t0); trem.start(t0); w.stop(t0 + dur + 0.05); trem.stop(t0 + dur + 0.05);
+      }
+      break;
+    }
+    case 'swing': glassAir(kit, out, t0, dur * 0.55, 'bandpass', 350, 2400, 0.9, 0.7 * A, 0.9); glassAir(kit, out, t0 + dur * 0.5, dur * 0.6, 'bandpass', 2400, 500, 0.9, 0.5 * A, 0.05); glassKnock(kit, out, t0 + dur * 0.5, 160, 110, 0.6, 0.3 * A); break;
+    default: ping(t0, 3000, 0.1 * A, 0.3, 2);
   }
 }
 
@@ -1902,7 +2078,10 @@ function updateFoes(dt) {
 }
 
 // ---- what the aim and the summons ask of them
-function foeTargetable(f) { return f.alive && f.mode !== 'struck' && f.mode !== 'dying' && f.mode !== 'gone'; }
+function foeTargetable(f) { if (f.dragon) return dragonTargetable(); return f.alive && f.mode !== 'struck' && f.mode !== 'dying' && f.mode !== 'gone'; }
+// everything the aim may take: the crawlers, and the wyrm when it can be struck
+const _foeCand = [];
+function foeCandidates() { _foeCand.length = 0; for (const f of FOE.list) _foeCand.push(f); if (DRG.ready && dragonTargetable()) _foeCand.push(DRG.proxy); return _foeCand; }
 // the nearest live one with any plate within r of a point
 function foeNear(x, y, z, r) {
   let best = null, bd = r;
@@ -1913,10 +2092,11 @@ function foeNear(x, y, z, r) {
       if (d < bd) { bd = d; best = f; }
     }
   }
-  return best;
+  return best || dragonNear(x, y, z, r);
 }
 // kind: 'viper' | 'fox' — what struck it
 function foeHit(f, kind) {
+  if (f.dragon) return dragonHit(f, kind);
   if (!foeTargetable(f)) return false;
   f.mode = 'struck'; f.t = 0.42; f.flash = 1; f.killer = kind; FOE.kills++;
   const sp = G.spirits, smoke = sp && sp.smoke, color = kind === 'fox' ? sp.foxSmoke : sp.viperSmoke;
@@ -1991,12 +2171,13 @@ function updateAim(dt) {
   const away = g.chase.phase !== 'idle';                       // the camera is off following a summon
   const want = !!g.started && !away && (g.input.keys.has('KeyF') || AIM.touch) && (f.mode === 'flying' || f.mode === 'perched');
   let best = null, bestScore = 1e9, cur = null;
-  for (const e of FOE.list) {
+  for (const e of foeCandidates()) {
     if (!foeTargetable(e)) continue;
+    const range = e.dragon ? P.range * 1.9 : P.range;                       // the wyrm is big: it can be taken from farther off
     const dx = e.ax - bp.x, dy = e.ay - bp.y, dz = e.az - bp.z, d = Math.hypot(dx, dy, dz), off = Math.abs(wrapPi(Math.atan2(dx, dz) - f.yaw));
-    if (e === AIM.target && AIM.held && d < P.range * 1.25 && off < P.keepCone) cur = e;
-    if (d > P.range || off > P.cone) continue;
-    const score = off + (d / P.range) * 0.6;
+    if (e === AIM.target && AIM.held && d < range * 1.25 && off < P.keepCone) cur = e;
+    if (d > range || off > P.cone) continue;
+    const score = off + (d / range) * 0.6;
     if (score < bestScore) { bestScore = score; best = e; }
   }
   AIM.soft = best;
@@ -2268,37 +2449,56 @@ function summonFollow(chase, c, dt) {
 }
 
 // ============================================================================
-// 49 dragon — the mirror serpent that roams the plain.
+// 49 dragon — the mirror wyrm.
 //
-// models/dragon.glb is a sculpture: a long body of mirror panes in lead came,
-// lying in a hook on the ground with its neck reared and its head high. It has
-// no skeleton and no animation. Here it is given a spine and made to travel:
-//   • the body's centre line was traced through the sculpture once (the 53
-//     points below, tail to head, in the model's own units); every vertex is
-//     bound to the two nearest points on it, so the mesh becomes a skinned one
-//     with 53 bones without touching the file
-//   • on the ground it moves as a snake does, by lateral undulation: the head
-//     end steers a winding track and every part of the body behind passes
-//     through the same points of that track in turn — nothing slides sideways
-//   • the neck rises out of that track in a curve of its own and sways slowly,
-//     the head held steadier than the body that carries it
-//   • it wanders the moor beyond the stones, keeping to dry ground
+// models/dragon.glb is a sculpture: 528 triangular mirror panes in a lattice of
+// lead came, lying in a hook with its neck reared. It has no skeleton and no
+// animation. Here it is three times the size it first had in the game (about
+// 110 m from tail to head) and it is alive:
+//   • a spine is traced through it (the 53 points below, tail to head, in the
+//     model's own units). The lattice is skinned to that spine on the graphics
+//     card; every pane is a shard of its own, carried by the spine while it is
+//     in place and free to leave it
+//   • on the ground it moves as a snake does: the head steers a winding track
+//     and every part of the body behind passes through the same points of it
+//   • it notices her when she flies within reach, keeps its distance with its
+//     head turned to her, and fights (49b): panes leave the lattice and become
+//     lances, wheels, dragonflies, a cage of mirrors — or all of it becomes a
+//     great glass bird or a sword — and then fly home into the lattice
+//   • her summons can strike it: the panes round the strike are knocked out
+//     and lie in the grass until it calls them back; strike it often enough
+//     and the whole of it bursts, lies scattered, and builds itself again
+//   • she cannot fly through it: the body pushes her off
 // ============================================================================
 
 const DRAGON_LINE = [-62.44,2.39,-31.52,-60.05,2.34,-28.55,-57.67,2.31,-25.57,-55.3,2.32,-22.58,-52.96,2.36,-19.58,-50.65,2.41,-16.55,-48.42,2.47,-13.46,-46.28,2.53,-10.31,-44.22,2.6,-7.11,-42.19,2.67,-3.88,-40.13,2.75,-0.68,-37.96,2.85,2.46,-35.7,2.95,5.52,-33.33,3.06,8.5,-30.82,3.17,11.37,-28.11,3.29,14.04,-25.19,3.42,16.48,-22.06,3.56,18.64,-18.77,3.71,20.56,-15.35,3.85,22.22,-11.8,3.98,23.61,-8.12,4.13,24.57,-4.34,4.32,24.92,-0.56,4.57,24.6,3.1,4.88,23.61,6.66,5.18,22.29,10.23,5.35,20.96,13.89,5.35,19.91,17.61,5.16,19.14,21.21,4.83,17.96,23.8,4.41,15.33,24.83,4.25,11.69,25.91,4.61,8.07,27.86,5.48,4.93,29.99,6.62,1.99,31.53,7.98,-1.2,32.34,9.55,-4.57,32.72,11.37,-7.9,32.88,13.52,-11.04,32.93,15.94,-13.97,32.76,18.62,-16.67,32.27,21.43,-19.2,31.24,24.28,-21.5,29.63,27.08,-23.49,27.53,29.82,-25.12,25.17,32.52,-26.39,22.66,35.22,-27.33,20.03,37.91,-27.91,17.29,40.55,-28.16,14.41,43.04,-28.12,11.38,45.34,-27.88,8.18,47.36,-27.5,4.87,49.21,-27.06];
 const DRAGON_LIFT = 35;                 // the point where the body leaves the ground and becomes neck
 
 const DRG = {
-  ready: false, root: null, bones: [], n: DRAGON_LINE.length / 3, s: null, hArc: null,
+  ready: false, root: null, bones: [], n: DRAGON_LINE.length / 3, s: null, bindInv: null,
   x: 0, z: 0, base: 0, neck: 0, dist: 0, speed: 0, turn: 0, tx: null, tz: null, at: 0, count: 0,
+  mood: 'roam', circle: 1, rearX: 0, frozen: false, everHunted: false, everMoved: false,
+  pane: [], mesh: null, paneAttr: null, lattice: [], latMat: null, latFade: 1, latWant: 1, latTransparent: false,
+  gems: [], gemMats: [], gp: null, gq: null, gemForm: null, eye: 0,
+  move: null, cool: 5, last: '', lastWhole: -99, fury: 0, hits: [], shatter: 0, reform: false, clatterAt: 0,
+  spine: null, radius: null, herV: null, herP: null,
+  proxy: { dragon: true, alive: true, mode: 'idle', x: 0, y: 0, z: 0, ax: 0, ay: 0, az: 0, hx: 0, hy: 0, hz: 0 },
+  stats: { moves: {}, knocks: 0, struck: 0, shatters: 0, touches: 0 },
   P: {
-    scale: 0.185,                       // model units → metres: about 37 m from tail to head
-    speed: 3.3, wave: 16, swing: 0.7,   // m/s; metres per bend of its track; how far the heading swings each way (rad)
-    ringIn: 58, ringOut: 172,           // where it roams: metres from the home stone
-    rear: 1.1, sway: 1.1,               // how steeply the neck climbs before it bends over, rad; its side-to-side sway, metres at the head
+    scale: 0.555,                       // model units → metres: about 110 m from tail to head (three times the first version)
+    speed: 6.5, huntSpeed: 10.5,        // m/s
+    wave: 46, swing: 0.62,              // metres of track per bend; how far its heading swings each way (rad)
+    ringIn: 170, ringOut: 430,          // where it roams: metres from the first stone
+    rear: 1.1, sway: 2.4,               // how steeply the neck climbs before it arches over (rad); its sway at the head (m)
+    notice: 260, forget: 360,           // it takes notice of her within this, and lets her go beyond it
+    keep: [55, 100], home: 80,          // the distance it keeps from her; near the first stone she is left alone
+    thick: 0.16, lead: 0.17,            // a pane's thickness and the width of the came round it (m)
+    gap: [7.5, 4],                      // seconds between moves, calm … furious
+    struck: 10,                         // panes within this of a summon's strike are knocked out (m)
   },
 };
-const DRG_TRAIL = 200, DRG_STEP = 0.2;
+const DRG_TRAIL = 320, DRG_STEP = 0.6;
+const PM_ON = 0, PM_GO = 1, PM_HOLD = 2, PM_BACK = 3, PM_FREE = 4;
 let _dr = null;
 
 function setupDragon() {
@@ -2318,42 +2518,21 @@ function buildDragon(buf) {
     if (a.componentType === 5125) return new Uint32Array(buf.slice(off, off + a.count * n * 4));
     throw new Error('accessor type ' + a.componentType);
   };
-  const N = DRG.n, L = DRAGON_LINE, P = DRG.P;
-  // arc length along the spine, and the level distance covered by the neck
-  const s = new Float32Array(N), hArc = new Float32Array(N);
-  for (let i = 1; i < N; i++) {
-    const dx = L[i * 3] - L[i * 3 - 3], dy = L[i * 3 + 1] - L[i * 3 - 2], dz = L[i * 3 + 2] - L[i * 3 - 1];
-    s[i] = s[i - 1] + Math.hypot(dx, dy, dz); hArc[i] = i > DRAGON_LIFT ? hArc[i - 1] + Math.hypot(dx, dz) : 0;
-  }
-  DRG.s = s; DRG.hArc = hArc;
-
-  // ---- gather the sculpture by material; the head and its eyes ride the last bone, everything else is bound along the spine
-  const groups = new Map();
-  for (const node of json.nodes) {
-    if (node.mesh === undefined) continue;
-    const t = node.translation || [0, 0, 0], head = /^(Head|Eye|Nostril)/.test(node.name || '');
-    for (const prim of json.meshes[node.mesh].primitives) {
-      const pos = acc(prim.attributes.POSITION), nor = acc(prim.attributes.NORMAL), idx = acc(prim.indices), m = prim.material || 0;
-      let g = groups.get(m); if (!g) { g = { pos: [], nor: [], idx: [], si: [], sw: [], count: 0 }; groups.set(m, g); }
-      const n = pos.length / 3;
-      for (let i = 0; i < n; i++) {
-        const x = pos[i * 3] + t[0], y = pos[i * 3 + 1] + t[1], z = pos[i * 3 + 2] + t[2];
-        g.pos.push(x, y, z); g.nor.push(nor[i * 3], nor[i * 3 + 1], nor[i * 3 + 2]);
-        if (head) { g.si.push(N - 1, 0, 0, 0); g.sw.push(1, 0, 0, 0); continue; }
-        // nearest point on the spine
-        let best = 1e9, bj = 0, bt = 0;
-        for (let j = 0; j < N - 1; j++) {
-          const ax = L[j * 3], ay = L[j * 3 + 1], az = L[j * 3 + 2], ex = L[j * 3 + 3] - ax, ey = L[j * 3 + 4] - ay, ez = L[j * 3 + 5] - az;
-          const u = clamp01(((x - ax) * ex + (y - ay) * ey + (z - az) * ez) / (ex * ex + ey * ey + ez * ez));
-          const d = Math.hypot(ax + ex * u - x, ay + ey * u - y, az + ez * u - z);
-          if (d < best) { best = d; bj = j; bt = u; }
-        }
-        g.si.push(bj, bj + 1, 0, 0); g.sw.push(1 - bt, bt, 0, 0);
-      }
-      for (let i = 0; i < idx.length; i++) g.idx.push(idx[i] + g.count);
-      g.count += n;
+  const N = DRG.n, L = DRAGON_LINE, P = DRG.P, S = P.scale;
+  const s = new Float32Array(N);
+  for (let i = 1; i < N; i++) s[i] = s[i - 1] + Math.hypot(L[i * 3] - L[i * 3 - 3], L[i * 3 + 1] - L[i * 3 - 2], L[i * 3 + 2] - L[i * 3 - 1]);
+  DRG.s = s;
+  // the nearest point on the spine to a point of the sculpture: segment, fraction along it, distance
+  const nearest = (x, y, z) => {
+    let best = 1e9, bj = 0, bt = 0;
+    for (let j = 0; j < N - 1; j++) {
+      const ax = L[j * 3], ay = L[j * 3 + 1], az = L[j * 3 + 2], ex = L[j * 3 + 3] - ax, ey = L[j * 3 + 4] - ay, ez = L[j * 3 + 5] - az;
+      const u = clamp01(((x - ax) * ex + (y - ay) * ey + (z - az) * ez) / (ex * ex + ey * ey + ez * ez));
+      const d = Math.hypot(ax + ex * u - x, ay + ey * u - y, az + ez * u - z);
+      if (d < best) { best = d; bj = j; bt = u; }
     }
-  }
+    return [bj, bt, best];
+  };
 
   // ---- the classes for a skinned mesh, borrowed from the raven (the bundle does not export them by name)
   const anyBone = Object.values(BIRD.bones)[0]; let top = anyBone, skinned = null;
@@ -2362,46 +2541,232 @@ function buildDragon(buf) {
   if (!skinned) throw new Error('no skinned mesh to borrow classes from');
   const Bone = anyBone.constructor, SkinnedMesh = skinned.constructor, Skeleton = skinned.skeleton.constructor;
 
-  // ---- bones along the spine, each carrying the frame of the body there
-  _dr = { m: new T.Matrix4(), q: new Float32Array(N * 3), t: new T.Vector3(), b: new T.Vector3(), n: new T.Vector3(), p: { x: 0, z: 0 } };
-  const root = new T.Group(); root.name = 'violet-dragon'; root.scale.setScalar(P.scale);
+  // ---- bones along the spine, posed as the sculpture was made
+  _dr = {
+    m: new T.Matrix4(), q: new Float32Array(N * 3), t: new T.Vector3(), b: new T.Vector3(), n: new T.Vector3(), p: { x: 0, z: 0 },
+    be: new Float32Array(N * 16), tc: new T.Vector3(), tq: new T.Quaternion(), v: new T.Vector3(), w: new T.Vector3(), u: new T.Vector3(),
+    q2: new T.Quaternion(), q3: new T.Quaternion(), s3: new T.Vector3(),
+  };
+  DRG.spine = new Float32Array(N * 3); DRG.radius = new Float32Array(N).fill(2.6);
+  DRG.herV = new T.Vector3(); DRG.herP = new T.Vector3(); DRG.gp = new T.Vector3(); DRG.gq = new T.Quaternion();
+  const root = new T.Group(); root.name = 'violet-dragon'; root.scale.setScalar(S);
   const bones = [];
   for (let i = 0; i < N; i++) { const b = new Bone(); b.name = 'spine' + i; root.add(b); bones.push(b); }
   DRG.root = root; DRG.bones = bones;
-  dragonFrames(L, 1);                               // the bind pose: the sculpture as it was made
+  dragonFrames(L, 1);
   root.updateMatrixWorld(true);
+  DRG.bindInv = bones.map((b) => b.matrixWorld.clone().invert());
   const skeleton = new Skeleton(bones);
-  for (const [mi, g] of groups) {
-    const geo = new T.BufferGeometry();
-    geo.setAttribute('position', new T.BufferAttribute(new Float32Array(g.pos), 3));
-    geo.setAttribute('normal', new T.BufferAttribute(new Float32Array(g.nor), 3));
-    geo.setAttribute('skinIndex', new T.BufferAttribute(new Uint16Array(g.si), 4));
-    geo.setAttribute('skinWeight', new T.BufferAttribute(new Float32Array(g.sw), 4));
-    geo.setIndex(new T.BufferAttribute(g.count > 65535 ? new Uint32Array(g.idx) : new Uint16Array(g.idx), 1));
-    const src = json.materials[mi] || {}, pbr = src.pbrMetallicRoughness || {}, c = pbr.baseColorFactor || [1, 1, 1, 1];
-    const mat = new T.MeshPhysicalMaterial({ color: new T.Color(c[0], c[1], c[2]), metalness: pbr.metallicFactor === undefined ? 1 : pbr.metallicFactor, roughness: pbr.roughnessFactor === undefined ? 1 : pbr.roughnessFactor, side: 2 });
-    if (src.emissiveFactor) {
-      mat.emissive = new T.Color(src.emissiveFactor[0], src.emissiveFactor[1], src.emissiveFactor[2]);
-      const es = src.extensions && src.extensions.KHR_materials_emissive_strength; mat.emissiveIntensity = es ? es.emissiveStrength : 1;
+
+  // ---- the sculpture: mirror panes (one triangle each), the lattice of came, and the eyes
+  const lat = { pos: [], nor: [], si: [], sw: [], idx: [], count: 0, mi: 6 }, gemParts = [], radiusSamples = Array.from({ length: N }, () => []);
+  for (const node of json.nodes) {
+    if (node.mesh === undefined) continue;
+    const name = node.name || '', t = node.translation || [0, 0, 0];
+    const isLead = /Leading/.test(name), isGem = /^(Eye|Nostril)/.test(name), isHead = /^Head/.test(name), region = /^Fins/.test(name) ? 1 : isHead ? 2 : 0;
+    for (const prim of json.meshes[node.mesh].primitives) {
+      const pos = acc(prim.attributes.POSITION), nor = acc(prim.attributes.NORMAL), idx = acc(prim.indices), mi = prim.material || 0;
+      if (isGem) { gemParts.push({ pos, nor, idx, mi, t }); continue; }
+      if (isLead) {
+        lat.mi = mi;
+        const n = pos.length / 3;
+        for (let i = 0; i < n; i++) {
+          const x = pos[i * 3] + t[0], y = pos[i * 3 + 1] + t[1], z = pos[i * 3 + 2] + t[2];
+          lat.pos.push(x, y, z); lat.nor.push(nor[i * 3], nor[i * 3 + 1], nor[i * 3 + 2]);
+          if (isHead) { lat.si.push(N - 1, 0, 0, 0); lat.sw.push(1, 0, 0, 0); continue; }
+          const [bj, bt] = nearest(x, y, z); lat.si.push(bj, bj + 1, 0, 0); lat.sw.push(1 - bt, bt, 0, 0);
+        }
+        for (let i = 0; i < idx.length; i++) lat.idx.push(idx[i] + lat.count);
+        lat.count += n;
+        continue;
+      }
+      const src = json.materials[mi] || {}, pbr = src.pbrMetallicRoughness || {}, c = pbr.baseColorFactor || [1, 1, 1, 1];
+      for (let f = 0; f < idx.length; f += 3) {
+        const vv = [];
+        for (let k = 0; k < 3; k++) { const j = idx[f + k]; vv.push(pos[j * 3] + t[0], pos[j * 3 + 1] + t[1], pos[j * 3 + 2] + t[2]); }
+        DRG.pane.push(makePane(vv, region, c, pbr.roughnessFactor === undefined ? 0.06 : pbr.roughnessFactor, nearest, radiusSamples));
+      }
     }
-    mat.envMapIntensity = 1.5; mat.name = src.name || 'dragon'; mat.userData.rough = mat.roughness; (DRG.mats = DRG.mats || []).push(mat);
+  }
+  // how thick the body is at each point of the spine (for what she can fly into, and what a summon can hit)
+  for (let i = 0; i < N; i++) { const r = radiusSamples[i].sort((a, b) => a - b); if (r.length) DRG.radius[i] = r[Math.floor(r.length * 0.6)] * S; else if (i > 0) DRG.radius[i] = DRG.radius[i - 1]; }
+
+  // ---- the lattice: skinned to the spine as before
+  {
+    const geo = new T.BufferGeometry();
+    geo.setAttribute('position', new T.BufferAttribute(new Float32Array(lat.pos), 3));
+    geo.setAttribute('normal', new T.BufferAttribute(new Float32Array(lat.nor), 3));
+    geo.setAttribute('skinIndex', new T.BufferAttribute(new Uint16Array(lat.si), 4));
+    geo.setAttribute('skinWeight', new T.BufferAttribute(new Float32Array(lat.sw), 4));
+    geo.setIndex(new T.BufferAttribute(lat.count > 65535 ? new Uint32Array(lat.idx) : new Uint16Array(lat.idx), 1));
+    const mat = gltfMaterial(json.materials[lat.mi] || {});
+    mat.envMapIntensity = 1.2;
     const mesh = new SkinnedMesh(geo, mat);
-    mesh.frustumCulled = false; mesh.castShadow = UP.tier.name !== 'low'; mesh.receiveShadow = false; mesh.name = 'violet-dragon-' + (src.name || mi);
+    mesh.frustumCulled = false; mesh.castShadow = UP.tier.name !== 'low'; mesh.receiveShadow = false; mesh.name = 'violet-wyrm-lattice';
     root.add(mesh); mesh.bind(skeleton);
+    DRG.lattice.push(mesh); DRG.latMat = mat; DRG.latEmissive = mat.emissive.clone();
   }
   G.scene.add(root);
 
+  // ---- the eyes and the glow in the nostrils: carried by the head, or by whatever the wyrm has become
+  for (const g of gemParts) {
+    const geo = new T.BufferGeometry();
+    geo.setAttribute('position', new T.BufferAttribute(g.pos, 3));
+    geo.setAttribute('normal', new T.BufferAttribute(g.nor, 3));
+    geo.setIndex(new T.BufferAttribute(g.idx, 1));
+    const mat = gltfMaterial(json.materials[g.mi] || {});
+    const mesh = new T.Mesh(geo, mat);
+    mesh.castShadow = false; mesh.receiveShadow = false; mesh.frustumCulled = false;
+    mesh.userData.offset = new T.Vector3(g.t[0] * S, g.t[1] * S, g.t[2] * S).applyMatrix4(DRG.bindInv[N - 1]);     // in the head bone's own units
+    mesh.userData.glow = mat.emissiveIntensity;
+    G.scene.add(mesh); DRG.gems.push(mesh);
+  }
+  bones[N - 1].matrixWorld.decompose(DRG.gp, DRG.gq, _dr.s3);
+
+  buildShards();
+
   // ---- somewhere to start, with its body laid out behind it
   DRG.tx = new Float32Array(DRG_TRAIL); DRG.tz = new Float32Array(DRG_TRAIL);
-  for (let tries = 0; tries < 80; tries++) {
-    const a = Math.random() * TAU, r = lerp(P.ringIn + 25, P.ringOut - 25, Math.random());
+  for (let tries = 0; tries < 120; tries++) {
+    const a = Math.random() * TAU, r = lerp(P.ringIn + 40, P.ringOut - 40, Math.random());
     DRG.x = Math.cos(a) * r; DRG.z = Math.sin(a) * r; DRG.base = a + Math.PI / 2 + (Math.random() < 0.5 ? 0 : Math.PI);       // along the ring
-    if (landHeight(DRG.x, DRG.z) > LAND.waterLevel + 0.6) break;
+    if (dragonGround(DRG.x, DRG.z)) break;
   }
   DRG.neck = DRG.base; DRG.speed = P.speed; DRG.at = 0; DRG.count = DRG_TRAIL;
   for (let k = 0; k < DRG_TRAIL; k++) { const i = (DRG_TRAIL - k) % DRG_TRAIL; DRG.tx[i] = DRG.x - Math.sin(DRG.base) * k * DRG_STEP; DRG.tz[i] = DRG.z - Math.cos(DRG.base) * k * DRG_STEP; }
   DRG.ready = true;
   updateDragon(0);
+}
+
+// A material from the file's own description of it.
+function gltfMaterial(src) {
+  const pbr = src.pbrMetallicRoughness || {}, c = pbr.baseColorFactor || [1, 1, 1, 1];
+  const mat = new T.MeshStandardMaterial({ color: new T.Color(c[0], c[1], c[2]), metalness: pbr.metallicFactor === undefined ? 1 : pbr.metallicFactor, roughness: pbr.roughnessFactor === undefined ? 1 : pbr.roughnessFactor });
+  if (src.emissiveFactor) {
+    mat.emissive = new T.Color(src.emissiveFactor[0], src.emissiveFactor[1], src.emissiveFactor[2]);
+    const es = src.extensions && src.extensions.KHR_materials_emissive_strength; mat.emissiveIntensity = es ? es.emissiveStrength : 1;
+  }
+  mat.name = src.name || 'wyrm';
+  return mat;
+}
+
+// Is this a place it can lie? Dry ground, out of the storm, clear of the other creatures' haunts.
+function dragonGround(x, z) {
+  if (landHeight(x, z) < WORLD.water + 0.5 || snowAt(x, z) > 0.04) return false;
+  const ink = CRE.P.ink, sw = CRE.P.swarm;
+  return Math.hypot(x - ink.x, z - ink.z) > 70 && Math.hypot(x - sw.x, z - sw.z) > sw.radius + 40;
+}
+
+// One pane: its three corners bound to the spine, and its own shape in a frame of its own (centroid,
+// toward its sharpest corner, face normal), so it can be carried rigidly when it leaves.
+function makePane(vv, region, col, rough, nearest, radiusSamples) {
+  const N = DRG.n, S = DRG.P.scale, v = _dr.v;
+  const p = {
+    region, vb: new Int16Array(6), vw: new Float32Array(6), vl: new Float32Array(18), loc: new Float32Array(9), asm: new Float32Array(9), v9: new Float32Array(9),
+    mode: PM_ON, c: new T.Vector3(), q: new T.Quaternion(), c0: new T.Vector3(), q0: new T.Quaternion(), arc: new T.Vector3(), vel: new T.Vector3(), spin: new T.Vector3(),
+    t0: 0, dur: 1, started: true, fromOn: false, owner: null, slot: 0, rest: 0, ground: false, glow: 0, gx: 1e9, gz: 1e9, gh: 0,
+    tip: 0, bone: 0, area: 0, size: 0, sharp: 0, tint: new T.Color(col[0], col[1], col[2]), rough,
+  };
+  const W = vv.map((x) => x * S);
+  let boneSum = 0;
+  for (let k = 0; k < 3; k++) {
+    let j0 = N - 1, j1 = N - 1, w0 = 1, w1 = 0;
+    if (region !== 2) {
+      const [bj, bt, d] = nearest(vv[k * 3], vv[k * 3 + 1], vv[k * 3 + 2]);
+      j0 = bj; j1 = bj + 1; w0 = 1 - bt; w1 = bt;
+      if (region === 0) radiusSamples[bt < 0.5 ? bj : bj + 1].push(d);
+    }
+    boneSum += w0 * j0 + w1 * j1;
+    p.vb[k * 2] = j0; p.vb[k * 2 + 1] = j1; p.vw[k * 2] = w0; p.vw[k * 2 + 1] = w1;
+    for (let h = 0; h < 2; h++) {
+      v.set(W[k * 3], W[k * 3 + 1], W[k * 3 + 2]).applyMatrix4(DRG.bindInv[h ? j1 : j0]);
+      p.vl[(k * 2 + h) * 3] = v.x; p.vl[(k * 2 + h) * 3 + 1] = v.y; p.vl[(k * 2 + h) * 3 + 2] = v.z;
+    }
+  }
+  p.bone = boneSum / 3;
+  // its sharpest corner, which leads when it flies
+  const ang = [0, 1, 2].map((k) => {
+    const a = k * 3, b = ((k + 1) % 3) * 3, c = ((k + 2) % 3) * 3;
+    const ux = W[b] - W[a], uy = W[b + 1] - W[a + 1], uz = W[b + 2] - W[a + 2], wx = W[c] - W[a], wy = W[c + 1] - W[a + 1], wz = W[c + 2] - W[a + 2];
+    return Math.acos(clamp((ux * wx + uy * wy + uz * wz) / (Math.hypot(ux, uy, uz) * Math.hypot(wx, wy, wz) || 1), -1, 1));
+  });
+  p.tip = ang.indexOf(Math.min(...ang)); p.sharp = Math.min(...ang);
+  const gx = (W[0] + W[3] + W[6]) / 3, gy = (W[1] + W[4] + W[7]) / 3, gz = (W[2] + W[5] + W[8]) / 3;
+  const e1x = W[3] - W[0], e1y = W[4] - W[1], e1z = W[5] - W[2], e2x = W[6] - W[0], e2y = W[7] - W[1], e2z = W[8] - W[2];
+  let nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x; const nl = Math.hypot(nx, ny, nz) || 1;
+  p.area = nl / 2; nx /= nl; ny /= nl; nz /= nl;
+  let tx = W[p.tip * 3] - gx, ty = W[p.tip * 3 + 1] - gy, tz = W[p.tip * 3 + 2] - gz; const d = tx * nx + ty * ny + tz * nz;
+  tx -= d * nx; ty -= d * ny; tz -= d * nz; const tl = Math.hypot(tx, ty, tz) || 1; tx /= tl; ty /= tl; tz /= tl;
+  const yx = ny * tz - nz * ty, yy = nz * tx - nx * tz, yz = nx * ty - ny * tx;
+  for (let k = 0; k < 3; k++) {
+    const rx = W[k * 3] - gx, ry = W[k * 3 + 1] - gy, rz = W[k * 3 + 2] - gz;
+    p.loc[k * 3] = rx * tx + ry * ty + rz * tz; p.loc[k * 3 + 1] = rx * yx + ry * yy + rz * yz; p.loc[k * 3 + 2] = rx * nx + ry * ny + rz * nz;
+  }
+  p.size = Math.max(Math.hypot(e1x, e1y, e1z), Math.hypot(e2x, e2y, e2z), Math.hypot(W[6] - W[3], W[7] - W[4], W[8] - W[5]));
+  return p;
+}
+
+// All 528 panes are one instanced mesh of a thin triangular slab. Each instance's matrix maps the unit
+// slab onto its pane: its first two columns are two edges of the pane, the third is its normal times
+// the thickness. The shader puts the face normals right (the matrix shears) and draws the lead came
+// as a pale rim of constant width round every pane.
+function buildShards() {
+  const n = DRG.pane.length, pos = [], nor = [], side = [];
+  const add = (x, y, z, nx, ny, nz, sd) => { pos.push(x, y, z); nor.push(nx, ny, nz); side.push(sd); };
+  add(0, 0, 0.5, 0, 0, 1, 0); add(1, 0, 0.5, 0, 0, 1, 0); add(0, 1, 0.5, 0, 0, 1, 0);           // top
+  add(0, 0, -0.5, 0, 0, -1, 1); add(0, 1, -0.5, 0, 0, -1, 1); add(1, 0, -0.5, 0, 0, -1, 1);     // bottom
+  const quad = (ax, ay, bx, by, sd, nx, ny) => {                                                  // a side
+    add(ax, ay, -0.5, nx, ny, 0, sd); add(bx, by, -0.5, nx, ny, 0, sd); add(bx, by, 0.5, nx, ny, 0, sd);
+    add(ax, ay, -0.5, nx, ny, 0, sd); add(bx, by, 0.5, nx, ny, 0, sd); add(ax, ay, 0.5, nx, ny, 0, sd);
+  };
+  quad(0, 0, 1, 0, 2, 0, -1); quad(1, 0, 0, 1, 3, 0.7071, 0.7071); quad(0, 1, 0, 0, 4, -1, 0);
+  const geo = new T.BufferGeometry();
+  geo.setAttribute('position', new T.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new T.Float32BufferAttribute(nor, 3));
+  geo.setAttribute('aSide', new T.Float32BufferAttribute(side, 1));
+  const paneAttr = new T.InstancedBufferAttribute(new Float32Array(n * 2), 2);
+  paneAttr.setUsage(35048 /* dynamic */);
+  geo.setAttribute('aPane', paneAttr);
+  const U = { uLead: { value: DRG.P.lead }, uLeadCol: { value: new T.Color(0.72, 0.70, 0.85) }, uGlowCol: { value: new T.Color(0.55, 0.30, 1.0) }, uLeadGlow: { value: new T.Color(0.12, 0.09, 0.245) } };
+  const mat = new T.MeshStandardMaterial({ color: 0xffffff, metalness: 1, roughness: 0.06 });
+  mat.envMapIntensity = 1.5;
+  mat.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, U);
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float aSide; attribute vec2 aPane;\nvarying vec3 vEdge; varying float vSideF; varying vec2 vPane;')
+      .replace('#include <defaultnormal_vertex>', /* glsl */ `#include <defaultnormal_vertex>
+        #ifdef USE_INSTANCING
+          vec3 shE1 = instanceMatrix[0].xyz, shE2 = instanceMatrix[1].xyz, shN = normalize(instanceMatrix[2].xyz + vec3(0.0, 1e-7, 0.0));
+          vec3 shW = shN;
+          if (aSide > 0.5 && aSide < 1.5) shW = -shN;
+          else if (aSide > 1.5) { vec3 ed = aSide < 2.5 ? shE1 : (aSide < 3.5 ? shE2 - shE1 : -shE2); shW = normalize(cross(ed, shN)); }
+          transformedNormal = normalMatrix * shW;
+          float shA2 = length(cross(shE1, shE2));
+          vEdge = aSide > 1.5 ? vec3(0.0) : vec3(position.y * shA2 / max(length(shE1), 1e-4), (1.0 - position.x - position.y) * shA2 / max(length(shE2 - shE1), 1e-4), position.x * shA2 / max(length(shE2), 1e-4));
+        #else
+          vEdge = vec3(1.0);
+        #endif
+        vSideF = aSide; vPane = aPane;`);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vEdge; varying float vSideF; varying vec2 vPane;\nuniform float uLead; uniform vec3 uLeadCol; uniform vec3 uGlowCol; uniform vec3 uLeadGlow;\nfloat shLead;')
+      .replace('#include <color_fragment>', /* glsl */ `#include <color_fragment>
+        float shD = min(min(vEdge.x, vEdge.y), vEdge.z);
+        shLead = vSideF > 1.5 ? 1.0 : 1.0 - smoothstep(uLead * 0.55, uLead, shD);
+        diffuseColor.rgb = mix(diffuseColor.rgb, uLeadCol, shLead);`)
+      .replace('#include <roughnessmap_fragment>', /* glsl */ `#include <roughnessmap_fragment>
+        roughnessFactor = mix(vPane.x, 0.34, shLead);
+        roughnessFactor = max(roughnessFactor, 0.45 * smoothstep(150.0, 480.0, length(vViewPosition)));   // far off, a mirror is a pixel of moon: dull it`)
+      .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\nmetalnessFactor = mix(1.0, 0.9, shLead);')
+      .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance += uLeadGlow * shLead + uGlowCol * vPane.y * (0.35 + 0.65 * shLead);');
+  };
+  mat.customProgramCacheKey = () => 'violet-wyrm-shard-1';
+  const mesh = new T.InstancedMesh(geo, mat, n);
+  mesh.frustumCulled = false; mesh.castShadow = UP.tier.name !== 'low'; mesh.receiveShadow = false; mesh.name = 'violet-wyrm-shards';
+  mesh.instanceMatrix.setUsage(35048);
+  DRG.pane.forEach((p, i) => { mesh.setColorAt(i, p.tint); paneAttr.array[i * 2] = p.rough; });
+  mesh.instanceColor.needsUpdate = true;
+  G.scene.add(mesh);
+  DRG.mesh = mesh; DRG.paneAttr = paneAttr; DRG.shardMat = mat;
 }
 
 // Set every bone from a spine given as x,y,z triples (in units of 1/scale metres). The frame at each
@@ -2414,7 +2779,7 @@ function dragonFrames(q, unit) {
     const a = Math.max(i - 1, 0), c = Math.min(i + 1, N - 1);
     t.set(q[c * 3] - q[a * 3], q[c * 3 + 1] - q[a * 3 + 1], q[c * 3 + 2] - q[a * 3 + 2]).normalize();
     if (i <= DRAGON_LIFT) b.set(0, 1, 0);
-    b.addScaledVector(t, -b.dot(t)).normalize();          // on the ground: world up, squared; on the neck: the last up, carried on
+    b.addScaledVector(t, -b.dot(t)).normalize();
     n.crossVectors(b, t);
     m.makeBasis(n, b, t);
     const bone = DRG.bones[i];
@@ -2435,34 +2800,61 @@ function dragonTrail(D, out) {
 
 function updateDragon(dt) {
   if (!DRG.ready) return;
-  // From far off a mirror pane is a single pixel of moon, and the bloom spreads one pixel into a square.
-  // So the panes are a little duller the farther away they are seen from.
-  if (DRG.mats) { const far = smooth(120, 380, Math.hypot(G.camera.position.x - DRG.x, G.camera.position.z - DRG.z)); for (const m of DRG.mats) { m.envMapIntensity = lerp(1.5, 0.35, far); m.roughness = lerp(m.userData.rough, Math.max(m.userData.rough, 0.5), far); } }
-  const P = DRG.P, k = P.scale, N = DRG.n, L = DRAGON_LINE, q = _dr.q, t = UP.clock;
-  if (dt > 0) {
-    // ---- where it is going: a slow wander, bent away from water, from the stones and from the edge of its range
-    let turn = (vnoise2(t * 0.07, 3.3, 71) - 0.5) * 0.5;
-    const r = Math.hypot(DRG.x, DRG.z);
-    let blocked = r > P.ringOut || r < P.ringIn;
-    for (const d of [9, 18]) { if (blocked) break; const ax = DRG.x + Math.sin(DRG.base) * d, az = DRG.z + Math.cos(DRG.base) * d, ar = Math.hypot(ax, az); blocked = ar > P.ringOut || ar < P.ringIn || landHeight(ax, az) < LAND.waterLevel + 0.35; }
-    if (blocked) {
-      // swing round toward the middle of its range, always the same way until clear
-      const mid = (P.ringIn + P.ringOut) / 2, want = Math.atan2(-DRG.x, -DRG.z) + (r < mid ? Math.PI : 0);
-      if (!DRG.turn) DRG.turn = Math.sign(wrapPi(want - DRG.base)) || 1;
-      turn = DRG.turn * 0.42;
-    } else DRG.turn = 0;
-    DRG.base = wrapPi(DRG.base + turn * dt);
-    DRG.speed = damp(DRG.speed, P.speed * (0.8 + 0.5 * vnoise2(t * 0.11, 9.1, 73)), 0.8, dt);
-    // ---- the winding track: the heading swings from side to side with distance covered
-    DRG.dist += DRG.speed * dt;
-    const psi = DRG.base + P.swing * Math.sin((DRG.dist / P.wave) * TAU);
-    DRG.x += Math.sin(psi) * DRG.speed * dt; DRG.z += Math.cos(psi) * DRG.speed * dt;
-    DRG.neck = dampAngle(DRG.neck, DRG.base + 0.3 * P.swing * Math.sin((DRG.dist / P.wave) * TAU), 1.6, dt);
-    const i = DRG.at;
-    if (Math.hypot(DRG.x - DRG.tx[i], DRG.z - DRG.tz[i]) >= DRG_STEP) { const j = (i + 1) % DRG_TRAIL; DRG.tx[j] = DRG.x; DRG.tz[j] = DRG.z; DRG.at = j; DRG.count = Math.min(DRG_TRAIL, DRG.count + 1); }
+  const t0 = performance.now(), t = UP.clock, f = G.flight;
+  // her velocity, for leading a throw
+  if (dt > 1e-4) { _dr.v.copy(f.position).sub(DRG.herP).multiplyScalar(1 / dt); if (_dr.v.lengthSq() < 4000) DRG.herV.lerp(_dr.v, 1 - Math.exp(-dt * 6)); }
+  DRG.herP.copy(f.position);
+  if (dt > 0) { dragonMind(dt, t); if (!DRG.frozen) dragonWalk(dt, t); }
+  dragonPose(t);
+  dragonSkin();
+  dragonPanes(dt, t);
+  dragonDraw();
+  dragonLook(dt);
+  if (dt > 0) dragonTouch();
+  DRG.cost = lerp(DRG.cost || 0, performance.now() - t0, 0.1);         // ms a frame, smoothed (debug)
+}
+
+// ---------------------------------------------------------------- where it goes
+function dragonWalk(dt, t) {
+  const P = DRG.P, bp = G.flight.position, hunting = DRG.mood === 'hunt';
+  let turn;
+  if (hunting) {
+    const toB = Math.atan2(bp.x - DRG.x, bp.z - DRG.z), d = Math.hypot(bp.x - DRG.x, bp.z - DRG.z);
+    let want = toB;
+    if (d < P.keep[0]) want = toB + Math.PI * 0.8 * DRG.circle; else if (d < P.keep[1]) want = toB + Math.PI * 0.5 * DRG.circle;
+    turn = clamp(wrapPi(want - DRG.base) * 0.8, -0.42, 0.42);
+  } else turn = (vnoise2(t * 0.05, 3.3, 71) - 0.5) * 0.35;
+  // stay on dry ground, out of the storm and the other creatures' haunts, inside its range
+  const r = Math.hypot(DRG.x, DRG.z), lo = hunting ? 125 : P.ringIn, hi = hunting ? WORLD.R * 0.86 : P.ringOut;
+  let blocked = r > hi || r < lo;
+  for (const d of [24, 48]) {
+    if (blocked) break;
+    const ax = DRG.x + Math.sin(DRG.base) * d, az = DRG.z + Math.cos(DRG.base) * d, ar = Math.hypot(ax, az);
+    blocked = ar > hi || ar < lo || !dragonGround(ax, az);
   }
-  // ---- the spine: the body along the track it has already travelled, the neck rising ahead of it
-  const sL = DRG.s[DRAGON_LIFT], inv = 1 / k, p = _dr.p;
+  if (blocked) {
+    const mid = (lo + hi) / 2, want = Math.atan2(-DRG.x, -DRG.z) + (r < mid ? Math.PI : 0);
+    if (!DRG.turn) DRG.turn = Math.sign(wrapPi(want - DRG.base)) || 1;
+    turn = DRG.turn * 0.45;
+  } else DRG.turn = 0;
+  DRG.base = wrapPi(DRG.base + turn * dt);
+  const want = (hunting ? P.huntSpeed : P.speed) * (0.85 + 0.3 * vnoise2(t * 0.11, 9.1, 73)) * (DRG.move && DRG.move.slow ? 0.4 : 1);
+  DRG.speed = damp(DRG.speed, want, 0.8, dt);
+  DRG.dist += DRG.speed * dt;
+  const psi = DRG.base + P.swing * Math.sin((DRG.dist / P.wave) * TAU);
+  DRG.x += Math.sin(psi) * DRG.speed * dt; DRG.z += Math.cos(psi) * DRG.speed * dt;
+  const toHer = clamp(wrapPi(Math.atan2(bp.x - DRG.x, bp.z - DRG.z) - DRG.base), -1.3, 1.3);
+  DRG.neck = dampAngle(DRG.neck, DRG.base + (hunting ? toHer : 0.3 * P.swing * Math.sin((DRG.dist / P.wave) * TAU)), hunting ? 1.5 : 1.0, dt);
+  const i = DRG.at;
+  if (Math.hypot(DRG.x - DRG.tx[i], DRG.z - DRG.tz[i]) >= DRG_STEP) { const j = (i + 1) % DRG_TRAIL; DRG.tx[j] = DRG.x; DRG.tz[j] = DRG.z; DRG.at = j; DRG.count = Math.min(DRG_TRAIL, DRG.count + 1); }
+  // the head lifts to meet her when she is high, and a move may ask for more
+  const ground = landHeight(DRG.x, DRG.z), rearWant = (hunting ? clamp((bp.y - ground - 30) / 90, -0.2, 0.32) : 0) + (DRG.move && DRG.move.rear ? DRG.move.rear : 0);
+  DRG.rearX = damp(DRG.rearX, rearWant, 1.2, dt);
+}
+
+// ---------------------------------------------------------------- the spine and the bones
+function dragonPose(t) {
+  const P = DRG.P, k = P.scale, N = DRG.n, L = DRAGON_LINE, q = _dr.q, sL = DRG.s[DRAGON_LIFT], inv = 1 / k, p = _dr.p;
   let liftY = 0;
   for (let i = 0; i <= DRAGON_LIFT; i++) {
     dragonTrail((sL - DRG.s[i]) * k, p);
@@ -2474,18 +2866,937 @@ function updateDragon(dt) {
   const sway = P.sway * (Math.sin(t * 0.5) + 0.35 * Math.sin(t * 1.3 + 1));
   // the neck leaves the ground, climbs, and arches over at the top, so the head rides level and looks where it is going.
   // Each joint keeps its own length; only the angle it climbs at changes along the neck.
-  const rear = P.rear + 0.09 * Math.sin(t * 0.31);
+  const rear = P.rear + DRG.rearX + 0.09 * Math.sin(t * 0.31);
   let ahead = 0, up = 0;
   for (let i = DRAGON_LIFT + 1; i < N; i++) {
     const u = (DRG.s[i] - sL) / top, um = ((DRG.s[i] + DRG.s[i - 1]) / 2 - sL) / top, ds = (DRG.s[i] - DRG.s[i - 1]) * k;
-    const climb = rear * smooth(0, 0.18, um) * (1 - 1.5 * smooth(0.5, 0.97, um));       // up, over, and a little down again: the head is carried level
+    const climb = rear * smooth(0, 0.18, um) * (1 - 1.5 * smooth(0.5, 0.97, um));
     ahead += Math.cos(climb) * ds; up += Math.sin(climb) * ds;
     const w = Math.pow(u, 1.6);
     const x = DRG.x + fx * ahead + fz * sway * w, z = DRG.z + fz * ahead - fx * sway * w;
     q[i * 3] = x * inv; q[i * 3 + 1] = (liftY + up + 0.25 * w * Math.sin(t * 0.8)) * inv; q[i * 3 + 2] = z * inv;
   }
   dragonFrames(q, 1);
+  DRG.root.updateMatrixWorld(true);
+  const be = _dr.be, sp = DRG.spine;
+  for (let i = 0; i < N; i++) { be.set(DRG.bones[i].matrixWorld.elements, i * 16); sp[i * 3] = q[i * 3] * k; sp[i * 3 + 1] = q[i * 3 + 1] * k; sp[i * 3 + 2] = q[i * 3 + 2] * k; }
 }
+
+// Where every pane would be if it were in its place: linear blend of the two spine bones it hangs from.
+function dragonSkin() {
+  const B = _dr.be;
+  for (const p of DRG.pane) {
+    for (let k = 0; k < 3; k++) {
+      let x = 0, y = 0, z = 0;
+      for (let h = 0; h < 2; h++) {
+        const w = p.vw[k * 2 + h]; if (w <= 0) continue;
+        const o = p.vb[k * 2 + h] * 16, l = (k * 2 + h) * 3, lx = p.vl[l], ly = p.vl[l + 1], lz = p.vl[l + 2];
+        x += w * (B[o] * lx + B[o + 4] * ly + B[o + 8] * lz + B[o + 12]);
+        y += w * (B[o + 1] * lx + B[o + 5] * ly + B[o + 9] * lz + B[o + 13]);
+        z += w * (B[o + 2] * lx + B[o + 6] * ly + B[o + 10] * lz + B[o + 14]);
+      }
+      p.asm[k * 3] = x; p.asm[k * 3 + 1] = y; p.asm[k * 3 + 2] = z;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- the panes
+// A pane's pose in its place: centroid, and its frame from its own corners.
+function paneAsmPose(p, c, q) {
+  const a = p.asm;
+  const cx = (a[0] + a[3] + a[6]) / 3, cy = (a[1] + a[4] + a[7]) / 3, cz = (a[2] + a[5] + a[8]) / 3;
+  const e1x = a[3] - a[0], e1y = a[4] - a[1], e1z = a[5] - a[2], e2x = a[6] - a[0], e2y = a[7] - a[1], e2z = a[8] - a[2];
+  c.set(cx, cy, cz);
+  return frameQ(q, a[p.tip * 3] - cx, a[p.tip * 3 + 1] - cy, a[p.tip * 3 + 2] - cz, e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x);
+}
+
+// A rotation that turns a pane's sharpest corner toward (xx, xy, xz) and its face toward (nx, ny, nz).
+function frameQ(q, xx, xy, xz, nx, ny, nz) {
+  let l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
+  const d = xx * nx + xy * ny + xz * nz; xx -= d * nx; xy -= d * ny; xz -= d * nz; l = Math.hypot(xx, xy, xz);
+  if (l < 1e-6) { if (Math.abs(nx) < 0.9) { xx = 0; xy = -nz; xz = ny; } else { xx = -nz; xy = 0; xz = nx; } l = Math.hypot(xx, xy, xz) || 1; }
+  xx /= l; xy /= l; xz /= l;
+  const yx = ny * xz - nz * xy, yy = nz * xx - nx * xz, yz = nx * xy - ny * xx;
+  _dr.m.set(xx, yx, nx, 0, xy, yy, ny, 0, xz, yz, nz, 0, 0, 0, 0, 1);
+  return q.setFromRotationMatrix(_dr.m);
+}
+
+// Send a pane to slot `slot` of a move, starting after `delay` s and taking `dur` s, its path bowed by (ax, ay, az).
+function paneGo(p, owner, slot, delay, dur, ax, ay, az) {
+  p.fromOn = p.mode === PM_ON;
+  p.mode = PM_GO; p.owner = owner; p.slot = slot; p.t0 = UP.clock + delay; p.dur = dur; p.started = false; p.arc.set(ax, ay, az);
+}
+// Call a pane home.
+function paneBack(p, delay, dur) {
+  if (p.mode === PM_ON) return;
+  if (p.mode === PM_GO && !p.started && p.fromOn) { p.mode = PM_ON; p.owner = null; return; }
+  p.mode = PM_BACK; p.owner = null; p.t0 = UP.clock + delay; p.dur = dur; p.started = false; p.fromOn = false;
+  p.arc.set((Math.random() - 0.5) * 10, 5 + Math.random() * 9, (Math.random() - 0.5) * 10);
+}
+// Throw a pane: it flies, tumbles, falls, lies where it lands, and after `rest` s goes home.
+function paneFree(p, vx, vy, vz, spin, rest) {
+  if (p.mode === PM_ON || (p.mode === PM_GO && !p.started && p.fromOn)) paneAsmPose(p, p.c, p.q);
+  p.mode = PM_FREE; p.owner = null; p.vel.set(vx, vy, vz); p.rest = rest; p.ground = false;
+  p.spin.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize().multiplyScalar(spin);
+}
+
+// The drawn corners from a rigid pose.
+function paneRigid(p) {
+  const q = p.q, x = q.x, y = q.y, z = q.z, w = q.w;
+  const r00 = 1 - 2 * (y * y + z * z), r01 = 2 * (x * y - z * w), r02 = 2 * (x * z + y * w);
+  const r10 = 2 * (x * y + z * w), r11 = 1 - 2 * (x * x + z * z), r12 = 2 * (y * z - x * w);
+  const r20 = 2 * (x * z - y * w), r21 = 2 * (y * z + x * w), r22 = 1 - 2 * (x * x + y * y);
+  const L = p.loc, v = p.v9, c = p.c;
+  for (let k = 0; k < 3; k++) {
+    const lx = L[k * 3], ly = L[k * 3 + 1], lz = L[k * 3 + 2];
+    v[k * 3] = c.x + r00 * lx + r01 * ly + r02 * lz; v[k * 3 + 1] = c.y + r10 * lx + r11 * ly + r12 * lz; v[k * 3 + 2] = c.z + r20 * lx + r21 * ly + r22 * lz;
+  }
+}
+
+function dragonPanes(dt, t) {
+  const tc = _dr.tc, tq = _dr.tq;
+  for (const p of DRG.pane) {
+    p.glow = p.glow > 0.002 ? p.glow * Math.exp(-dt * 2.5) : 0;
+    if (p.mode === PM_ON) { p.v9.set(p.asm); continue; }
+    if (p.mode === PM_HOLD) { p.owner.slot(p.slot, p.c, p.q); paneRigid(p); continue; }
+    if (p.mode === PM_GO || p.mode === PM_BACK) {
+      if (!p.started) {
+        if (t < p.t0) { if (p.fromOn) p.v9.set(p.asm); else paneRigid(p); continue; }
+        if (p.fromOn) paneAsmPose(p, p.c0, p.q0); else { p.c0.copy(p.c); p.q0.copy(p.q); }
+        p.started = true;
+      }
+      const u = clamp01((t - p.t0) / Math.max(p.dur, 1e-3)), e = u * u * (3 - 2 * u), a = 1 - e;
+      if (p.mode === PM_GO) p.owner.slot(p.slot, tc, tq); else paneAsmPose(p, tc, tq);
+      // a curve from where it was, bowed by its arc, to where its place is now
+      p.c.set(a * a * p.c0.x + 2 * a * e * (p.c0.x + p.arc.x) + e * e * tc.x, a * a * p.c0.y + 2 * a * e * (p.c0.y + p.arc.y) + e * e * tc.y, a * a * p.c0.z + 2 * a * e * (p.c0.z + p.arc.z) + e * e * tc.z);
+      p.q.slerpQuaternions(p.q0, tq, e);
+      paneRigid(p);
+      if (p.mode === PM_BACK && u > 0.8) { const w = smooth(0.8, 1, u); for (let k = 0; k < 9; k++) p.v9[k] += (p.asm[k] - p.v9[k]) * w; }
+      if (u >= 1) {
+        if (p.mode === PM_GO) p.mode = PM_HOLD;
+        else { p.mode = PM_ON; p.v9.set(p.asm); if (t - DRG.clatterAt > 0.12) { DRG.clatterAt = t; wyrmSound('ping', p.c.x, p.c.z, 0.35); } }
+      }
+      continue;
+    }
+    // PM_FREE: thrown glass. It falls, tumbles, skids, and settles flat where it lands.
+    if (!p.ground) {
+      p.vel.y -= 12 * dt; p.vel.multiplyScalar(Math.exp(-dt * 0.35));
+      p.c.addScaledVector(p.vel, dt);
+      const sl = p.spin.length();
+      if (sl > 1e-3) { _dr.q2.setFromAxisAngle(_dr.u.copy(p.spin).multiplyScalar(1 / sl), sl * dt); p.q.premultiply(_dr.q2); }
+      if (Math.abs(p.c.x - p.gx) + Math.abs(p.c.z - p.gz) > 2.5) { p.gx = p.c.x; p.gz = p.c.z; p.gh = landHeight(p.c.x, p.c.z); }      // the ground under it, asked again only when it has moved
+      const floor = p.gh + 0.1;
+      if (p.c.y < floor) {
+        p.c.y = floor;
+        if (p.vel.y < -3) { p.vel.y *= -0.22; p.vel.x *= 0.5; p.vel.z *= 0.5; p.spin.multiplyScalar(0.45); }
+        else { p.ground = true; p.vel.set(0, 0, 0); }
+        if (t - DRG.clatterAt > 0.09) { DRG.clatterAt = t; wyrmSound('ping', p.c.x, p.c.z, 0.45); }
+      }
+    } else {
+      const x = _dr.v.set(1, 0, 0).applyQuaternion(p.q), n = _dr.w.set(0, 0, 1).applyQuaternion(p.q);
+      frameQ(_dr.q3, x.x, 0, x.z, 0, n.y < 0 ? -1 : 1, 0);
+      p.q.slerp(_dr.q3, 1 - Math.exp(-dt * 6));
+    }
+    paneRigid(p);
+    p.rest -= dt;
+    if (p.rest <= 0) paneBack(p, 0, 1.2 + Math.random() * 0.9);
+  }
+}
+
+function dragonDraw() {
+  const arr = DRG.mesh.instanceMatrix.array, pa = DRG.paneAttr.array, th = DRG.P.thick;
+  for (let i = 0; i < DRG.pane.length; i++) {
+    const p = DRG.pane[i], v = p.v9, o = i * 16;
+    const ax = v[0], ay = v[1], az = v[2], e1x = v[3] - ax, e1y = v[4] - ay, e1z = v[5] - az, e2x = v[6] - ax, e2y = v[7] - ay, e2z = v[8] - az;
+    let nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x; const k = th / (Math.hypot(nx, ny, nz) || 1);
+    arr[o] = e1x; arr[o + 1] = e1y; arr[o + 2] = e1z; arr[o + 3] = 0;
+    arr[o + 4] = e2x; arr[o + 5] = e2y; arr[o + 6] = e2z; arr[o + 7] = 0;
+    arr[o + 8] = nx * k; arr[o + 9] = ny * k; arr[o + 10] = nz * k; arr[o + 11] = 0;
+    arr[o + 12] = ax; arr[o + 13] = ay; arr[o + 14] = az; arr[o + 15] = 1;
+    pa[i * 2 + 1] = p.glow;
+  }
+  DRG.mesh.instanceMatrix.needsUpdate = true; DRG.paneAttr.needsUpdate = true;
+}
+
+// ---------------------------------------------------------------- the lattice, the eyes, and what she can aim at
+function dragonLook(dt) {
+  const P = DRG.P, N = DRG.n;
+  // the lattice fades when all its glass has gone into another shape, and glows as it goes and comes back
+  DRG.latFade = damp(DRG.latFade, DRG.latWant, 2.4, dt);
+  const fade = DRG.latFade, wantT = fade < 0.995, mat = DRG.latMat;
+  if (wantT !== DRG.latTransparent) { DRG.latTransparent = wantT; mat.transparent = wantT; mat.needsUpdate = true; }
+  mat.opacity = fade; mat.depthWrite = fade > 0.5;
+  mat.emissive.copy(DRG.latEmissive).multiplyScalar(1 + 5 * (1 - fade) * fade * 4 + 2.5 * DRG.eye * 0.3);
+  for (const m of DRG.lattice) m.visible = fade > 0.01;
+  // the eyes: in the head, or in whatever the wyrm has become
+  const B = DRG.bones[N - 1].matrixWorld;
+  if (DRG.gemForm && DRG.gemForm(_dr.tc, _dr.tq)) { /* the move says where */ } else { B.decompose(_dr.tc, _dr.tq, _dr.s3); }
+  const k = DRG.gemForm ? 1 - Math.exp(-dt * 3) : 1 - Math.exp(-dt * 6);
+  DRG.gp.lerp(_dr.tc, dt > 0 ? k : 1); DRG.gq.slerp(_dr.tq, dt > 0 ? k : 1);
+  const want = DRG.mood === 'hunt' ? 1 : 0;
+  DRG.eye = damp(DRG.eye, want + (DRG.move ? 0.6 : 0), 2, dt);
+  for (const g of DRG.gems) {
+    g.position.copy(g.userData.offset).multiplyScalar(P.scale).applyQuaternion(DRG.gq).add(DRG.gp);
+    g.quaternion.copy(DRG.gq); g.scale.setScalar(P.scale);
+    g.material.emissiveIntensity = g.userData.glow * (1 + 1.8 * DRG.eye);
+    g.visible = DRG.shatter <= 0 || DRG.reform;
+  }
+  // what a summon aims at: the nearest part of the body to her
+  const bp = G.flight.position, sp = DRG.spine, pr = DRG.proxy;
+  let best = N - 1, bd = 1e18;
+  for (let i = 0; i < N; i += 2) { const d = (bp.x - sp[i * 3]) ** 2 + (bp.y - sp[i * 3 + 1]) ** 2 + (bp.z - sp[i * 3 + 2]) ** 2; if (d < bd) { bd = d; best = i; } }
+  pr.x = DRG.x; pr.y = sp[1]; pr.z = DRG.z;
+  pr.ax = sp[best * 3]; pr.ay = sp[best * 3 + 1] + DRG.radius[best] * 0.4; pr.az = sp[best * 3 + 2];
+}
+
+// She cannot fly through it: the body shoulders her off.
+function dragonTouch() {
+  const f = G.flight;
+  if (!G.started || f.mode !== 'flying' || DRG.frozen || DRG.latFade < 0.6) return;
+  const bp = f.position, sp = DRG.spine, N = DRG.n;
+  for (let i = 0; i < N; i++) {
+    const dx = bp.x - sp[i * 3], dy = bp.y - sp[i * 3 + 1], dz = bp.z - sp[i * 3 + 2], r = DRG.radius[i] + 1.1, d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 >= r * r) continue;
+    const d = Math.sqrt(d2) || 1;
+    bp.x = sp[i * 3] + dx / d * r; bp.y = sp[i * 3 + 1] + dy / d * r; bp.z = sp[i * 3 + 2] + dz / d * r;
+    if (dragonKnock(dx / d, dy / d + 0.4, dz / d, 0.3, 'touch')) DRG.stats.touches++;
+  }
+}
+
+// Something of the wyrm's struck her.
+function dragonKnock(dx, dy, dz, s, why) {
+  if (!G.started || !knockBird(dx, dy, dz, s)) return false;
+  DRG.stats.knocks++; flyEvent('knock', s, { why });
+  audioGlass('hit', Math.min(1, 0.45 + s * 0.6), { pan: 0 });
+  return true;
+}
+
+// ---------------------------------------------------------------- its mind
+function dragonMind(dt, t) {
+  const P = DRG.P, f = G.flight, bp = f.position, N = DRG.n, sp = DRG.spine;
+  const hx = sp[(N - 1) * 3], hz = sp[(N - 1) * 3 + 2], d = Math.hypot(bp.x - hx, bp.z - hz), dHome = Math.hypot(bp.x, bp.z);
+  const flying = f.mode === 'flying';
+  if (DRG.mood === 'roam') {
+    if (G.started && flying && d < P.notice && dHome > P.home && DRG.shatter <= 0) {
+      DRG.mood = 'hunt'; DRG.circle = Math.random() < 0.5 ? -1 : 1; DRG.cool = Math.min(DRG.cool, DRG.everHunted ? 2.5 : 3.2); DRG.everHunted = true;
+      wyrmSound('notice', hx, hz, 1);
+    }
+  } else if (!G.started || d > P.forget || dHome < P.home * 0.8) DRG.mood = 'roam';
+
+  if (DRG.shatter > 0) {
+    DRG.shatter -= dt;
+    if (DRG.shatter < 2.6 && !DRG.reform) {
+      DRG.reform = true; DRG.latWant = 1;
+      for (const p of DRG.pane) if (p.mode === PM_FREE) p.rest = Math.min(p.rest, Math.random() * 0.9);
+      wyrmSound('gather', DRG.x, DRG.z, 0.7, { dur: 2.2 });
+    }
+    if (DRG.shatter <= 0) { DRG.shatter = 0; DRG.reform = false; DRG.frozen = false; DRG.cool = 3; }
+  }
+  if (DRG.move) {
+    if (DRG.move.update(dt, t)) {
+      const m = DRG.move; DRG.stats.moves[m.name] = (DRG.stats.moves[m.name] || 0) + 1; DRG.last = m.name; DRG.move = null;
+      if (m.whole) { DRG.frozen = false; DRG.latWant = 1; DRG.gemForm = null; }
+      DRG.cool = lerp(P.gap[0], P.gap[1], DRG.fury) * (0.8 + 0.4 * Math.random());
+    }
+  } else if (DRG.mood === 'hunt' && DRG.shatter <= 0 && flying) {
+    DRG.cool -= dt;
+    if (DRG.cool <= 0) { const m = wyrmChoose(d); if (m) { DRG.move = m; DRG.everMoved = true; } else DRG.cool = 1; }
+  }
+  DRG.fury = Math.max(0, DRG.fury - dt * 0.015);
+}
+
+// ---------------------------------------------------------------- struck by a summon
+function dragonTargetable() { return DRG.ready && !DRG.frozen && DRG.shatter <= 0 && DRG.latFade > 0.8; }
+
+// what a summon at (x, y, z) has run into, if it is the wyrm
+function dragonNear(x, y, z, r) {
+  if (!dragonTargetable()) return null;
+  const sp = DRG.spine, N = DRG.n; let best = -1, bd = 1e9;
+  for (let i = 0; i < N; i++) { const d = Math.hypot(x - sp[i * 3], y - sp[i * 3 + 1], z - sp[i * 3 + 2]) - DRG.radius[i]; if (d < bd) { bd = d; best = i; } }
+  if (bd > r) return null;
+  const pr = DRG.proxy; pr.hx = sp[best * 3]; pr.hy = sp[best * 3 + 1]; pr.hz = sp[best * 3 + 2];
+  return pr;
+}
+
+function dragonHit(pr, kind) {
+  if (!dragonTargetable()) return false;
+  const P = DRG.P, t = UP.clock;
+  for (const p of DRG.pane) {
+    if (p.mode !== PM_ON) continue;
+    const a = p.asm, cx = (a[0] + a[3] + a[6]) / 3, cy = (a[1] + a[4] + a[7]) / 3, cz = (a[2] + a[5] + a[8]) / 3;
+    const dx = cx - pr.hx, dy = cy - pr.hy, dz = cz - pr.hz, d = Math.hypot(dx, dy, dz);
+    if (d > P.struck) continue;
+    const k = 1 - d / P.struck, v = 5 + 13 * k, l = d || 1;
+    paneFree(p, dx / l * v + (Math.random() - 0.5) * 4, Math.abs(dy / l) * v * 0.5 + 4 + Math.random() * 6, dz / l * v + (Math.random() - 0.5) * 4, 3 + 6 * Math.random(), 2.6 + Math.random() * 1.8);
+    p.glow = 1;
+  }
+  DRG.hits = DRG.hits.filter((h) => t - h < 25); DRG.hits.push(t);
+  DRG.fury = Math.min(1, DRG.fury + 0.22); DRG.cool = Math.min(DRG.cool, 1.4); DRG.stats.struck++;
+  wyrmSound('crack', pr.hx, pr.hz, 1);
+  if (DRG.mood === 'roam') { DRG.mood = 'hunt'; DRG.everHunted = true; }
+  if (DRG.hits.length >= 6) dragonShatter();
+  return true;
+}
+
+// Struck once too often: the whole wyrm bursts, its glass lies across the moor, and it rebuilds itself.
+function dragonShatter() {
+  if (DRG.move) { wyrmAbort(DRG.move); DRG.move = null; }
+  const sp = DRG.spine;
+  for (const p of DRG.pane) {
+    if (p.mode !== PM_ON && p.mode !== PM_BACK && p.mode !== PM_FREE) continue;
+    if (p.mode === PM_BACK) { p.mode = PM_FREE; p.ground = false; }
+    const j = Math.round(p.bone) * 3, a = p.asm, cx = (a[0] + a[3] + a[6]) / 3, cy = (a[1] + a[4] + a[7]) / 3, cz = (a[2] + a[5] + a[8]) / 3;
+    let dx = cx - sp[j], dy = cy - sp[j + 1], dz = cz - sp[j + 2]; const l = Math.hypot(dx, dy, dz) || 1; dx /= l; dy /= l; dz /= l;
+    const v = 8 + Math.random() * 16;
+    paneFree(p, dx * v, Math.abs(dy) * v * 0.6 + 6 + Math.random() * 8, dz * v, 3 + Math.random() * 7, 6.2 + Math.random() * 1.2);
+    p.glow = 1;
+  }
+  DRG.hits = []; DRG.shatter = 8.5; DRG.reform = false; DRG.frozen = true; DRG.latWant = 0; DRG.stats.shatters++; DRG.fury = 0.3;
+  wyrmSound('crash', DRG.x, DRG.z, 1); wyrmSound('rain', DRG.x, DRG.z, 0.8, { dur: 2.6, delay: 0.4 });
+}
+
+// ============================================================================
+// 49b wyrm — what the mirror wyrm does with its glass.
+//
+// Every move borrows panes from the lattice, flies them to the places of a
+// shape, works the shape, and sends the glass home. The panes never change:
+// each shape is made of the same mirror triangles as the wyrm, set edge on,
+// face on or point first.
+//   lances        a fan of panes off the neck turns point-first and is thrown
+//                 at her, one after another; those that miss stand in the moor
+//   rose wheels   rings of panes off the tail spin up into stained-glass saws
+//                 and fly at her in boomerang loops
+//   dragonflies   the fins come away in fours, swarm her, and dart in
+//   mirror cage   the body's panes gather into a ball of mirrors round her and
+//                 close; get out before it shuts, or be thrown when it bursts
+//   great bird    all of it leaves the lattice and becomes a mirror raven some
+//                 ninety metres across, which passes over her, circles, and
+//                 dives through where she is
+//   glass sword   all of it becomes a sword the length of the wyrm, held up
+//                 over the moor, laid flat at her height and swept round
+// What strikes her throws her off her line (20 flight: knockBird). She has no
+// health to lose: the fight is in keeping her line.
+// ============================================================================
+
+const WYRM = { faces: null, bird: null, sword: null };
+const _wy = { a: null, b: null, c: null, d: null, e: null, m: null };
+function wyrmScratch() { if (!_wy.a) { _wy.a = new T.Vector3(); _wy.b = new T.Vector3(); _wy.c = new T.Vector3(); _wy.d = new T.Vector3(); _wy.e = new T.Vector3(); _wy.m = new T.Matrix4(); } }
+
+// A sound of the wyrm's, made at (x, z): fainter with distance, placed left or right of the camera.
+function wyrmSound(kind, x, z, s, more) {
+  const c = G.camera;
+  if (!c) return;
+  const dx = x - c.position.x, dz = z - c.position.z, d = Math.hypot(dx, dz), e = c.matrixWorld.elements;
+  const level = clamp(1.25 - d / 300, 0.06, 1) * (s === undefined ? 1 : s);
+  audioGlass(kind, level, Object.assign({ pan: d > 1 ? clamp((dx * e[0] + dz * e[2]) / d, -0.85, 0.85) : 0 }, more));
+}
+
+function wyrmHead(out) { const s = DRG.spine, i = (DRG.n - 1) * 3; return out.set(s[i], s[i + 1], s[i + 2]); }
+function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); const t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
+function halton(i, b) { let f = 1, r = 0; while (i > 0) { f /= b; r += f * (i % b); i = Math.floor(i / b); } return r; }
+function segDist3(px, py, pz, ax, ay, az, bx, by, bz) {
+  const ex = bx - ax, ey = by - ay, ez = bz - az, l2 = ex * ex + ey * ey + ez * ez;
+  const u = l2 > 1e-9 ? clamp01(((px - ax) * ex + (py - ay) * ey + (pz - az) * ez) / l2) : 0;
+  return Math.hypot(ax + ex * u - px, ay + ey * u - py, az + ez * u - pz);
+}
+// panes in their places that pass a test, sorted by a key or shuffled
+function wyrmPick(test, count, key) {
+  const out = [];
+  for (const p of DRG.pane) if (p.mode === PM_ON && test(p)) out.push(p);
+  if (key) out.sort((a, b) => key(a) - key(b)); else shuffle(out);
+  return out.slice(0, count);
+}
+function wyrmAllHome(m) { for (const p of m.panes) if (p.owner === m) return false; return true; }
+function wyrmRecall(m, spread, dur) { for (const p of m.panes) if (p.owner === m) paneBack(p, Math.random() * spread, dur * (0.85 + 0.3 * Math.random())); }
+function wyrmAbort(m) { wyrmRecall(m, 0.3, 1.3); if (m.whole) { DRG.frozen = false; DRG.latWant = 1; DRG.gemForm = null; } }
+
+// Which move next: by how far off she is, never the same twice running, the whole-body shapes seldom.
+function wyrmChoose(d) {
+  const all = DRG.pane.length, on = DRG.pane.reduce((n, p) => n + (p.mode === PM_ON ? 1 : 0), 0), her = G.flight.position;
+  if (!DRG.everMoved) return moveLances();
+  const high = her.y - landHeight(her.x, her.z), whole = on >= all * 0.97 && UP.clock - DRG.lastWhole > 26;
+  const opts = [
+    ['lances', d > 25 && d < 200 ? 3 : 0, moveLances],
+    ['wheels', d > 20 && d < 170 ? 2.4 : 0, moveWheels],
+    ['dragonflies', d < 180 ? 2.4 : 0, moveDragonflies],
+    ['cage', d < 160 && high < 90 ? 2 : 0, moveCage],
+    ['bird', whole && d < 240 ? 1.6 : 0, moveBird],
+    ['sword', whole && d > 20 && d < 115 ? 1.6 : 0, moveSword],
+  ].filter((o) => o[1] > 0 && o[0] !== DRG.last);
+  while (opts.length) {
+    let sum = 0; for (const o of opts) sum += o[1];
+    let r = Math.random() * sum, i = 0;
+    while (i < opts.length - 1 && r > opts[i][1]) { r -= opts[i][1]; i++; }
+    const m = opts[i][2]();
+    if (m) return m;
+    opts.splice(i, 1);
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- lances
+function moveLances() {
+  wyrmScratch();
+  const panes = wyrmPick((p) => p.region === 0 && p.bone >= 20, 14, (p) => p.sharp);
+  if (panes.length < 6) return null;
+  const n = panes.length;
+  const m = {
+    name: 'lances', panes, t: 0, slow: true, rear: 0.25, speed: 80,
+    fire: new Float32Array(n).fill(-1), stuck: new Float32Array(n).fill(-1), hit: new Uint8Array(n),
+    from: panes.map(() => new T.Vector3()), dir: panes.map(() => new T.Vector3()), at: panes.map(() => new T.Vector3()), q: panes.map(() => new T.Quaternion()),
+  };
+  panes.forEach((p, k) => paneGo(p, m, k, 0.06 * k, 0.9 + 0.3 * Math.random(), (Math.random() - 0.5) * 10, 10 + Math.random() * 8, (Math.random() - 0.5) * 10));
+  const h0 = wyrmHead(_wy.a); wyrmSound('peel', h0.x, h0.z, 1, { n });
+  m.slot = (k, c, q) => {
+    if (m.stuck[k] >= 0) { c.copy(m.at[k]); q.copy(m.q[k]); return; }
+    if (m.fire[k] >= 0) {
+      // in flight: point first, its face turning about its line
+      const tt = m.t - m.fire[k], d = m.dir[k];
+      c.copy(m.from[k]).addScaledVector(d, m.speed * tt);
+      let sx = -d.z, sz = d.x; const sl = Math.hypot(sx, sz) || 1; sx /= sl; sz /= sl;
+      const ux = -sz * d.y, uy = sz * d.x - sx * d.z, uz = sx * d.y, r = tt * 10 + k, cr = Math.cos(r), sr = Math.sin(r);
+      frameQ(q, d.x, d.y, d.z, sx * cr + ux * sr, uy * sr, sz * cr + uz * sr);
+      return;
+    }
+    // in the fan over the head, every one pointing at her, face up
+    const h = wyrmHead(_wy.b), her = G.flight.position;
+    let fx = her.x - h.x, fz = her.z - h.z; const fl = Math.hypot(fx, fz) || 1; fx /= fl; fz /= fl;
+    const a = (k / Math.max(1, n - 1) - 0.5) * 2.3, r = 16;
+    c.set(h.x - fx * 5 - fz * Math.sin(a) * r, h.y + 8 + Math.cos(a) * 6 + 0.5 * Math.sin(UP.clock * 3 + k), h.z - fz * 5 + fx * Math.sin(a) * r);
+    let dx = her.x - c.x, dy = her.y - c.y, dz = her.z - c.z; const dl = Math.hypot(dx, dy, dz) || 1; dx /= dl; dy /= dl; dz /= dl;
+    frameQ(q, dx, dy, dz, -dx * dy, 1 - dy * dy, -dz * dy);
+  };
+  m.update = (dt) => {
+    m.t += dt;
+    const her = G.flight.position, V = DRG.herV;
+    for (let k = 0; k < n; k++) {
+      const p = panes[k];
+      if (p.owner !== m) continue;
+      if (m.fire[k] < 0) {
+        if (p.mode === PM_HOLD) {
+          p.glow = Math.max(p.glow, 0.5 * smooth(1.0, 2.0, m.t));
+          if (m.t >= 2.0 + 0.13 * k) {
+            // thrown at where she will be when it arrives
+            const f = m.from[k].copy(p.c), lead = f.distanceTo(her) / m.speed;
+            m.dir[k].set(her.x + V.x * lead - f.x, her.y + V.y * lead - f.y, her.z + V.z * lead - f.z).normalize();
+            m.fire[k] = m.t; p.glow = 1;
+            wyrmSound('whoosh', f.x, f.z, 0.75, { dur: 0.55, f0: 2600, f1: 800 });
+          }
+        }
+        continue;
+      }
+      if (m.stuck[k] >= 0) { if (m.t - m.stuck[k] > 2.6) paneBack(p, 0, 1.3 + 0.5 * Math.random()); continue; }
+      const tt = m.t - m.fire[k], d = m.dir[k], cx = m.from[k].x + d.x * m.speed * tt, cy = m.from[k].y + d.y * m.speed * tt, cz = m.from[k].z + d.z * m.speed * tt;
+      if (!m.hit[k] && segDist3(her.x, her.y, her.z, cx - d.x * m.speed * dt, cy - d.y * m.speed * dt, cz - d.z * m.speed * dt, cx, cy, cz) < 2.4) { m.hit[k] = 1; dragonKnock(d.x, d.y, d.z, 0.55, 'lance'); }
+      // its point in the ground: it stands there, a third of it buried
+      const reach = p.size * 0.55, tx = cx + d.x * reach, ty = cy + d.y * reach, tz = cz + d.z * reach;
+      if (ty < landHeight(tx, tz)) {
+        m.at[k].set(cx + d.x * reach * 0.35, cy + d.y * reach * 0.35, cz + d.z * reach * 0.35); m.q[k].copy(p.q); m.stuck[k] = m.t;
+        wyrmSound('thunk', tx, tz, 0.9);
+      } else if (m.speed * tt > 280) paneBack(p, 0, 1.8);
+    }
+    if (m.t > 2.0 + 0.13 * n + 7) wyrmRecall(m, 0.4, 1.4);
+    return m.t > 1 && wyrmAllHome(m);
+  };
+  return m;
+}
+
+// ---------------------------------------------------------------- rose wheels
+function moveWheels() {
+  wyrmScratch();
+  const per = 9, pool = wyrmPick((p) => p.region === 0 && p.bone <= 22, per * 3, null), nw = Math.floor(pool.length / per);
+  if (nw < 2) return null;
+  const panes = pool.slice(0, nw * per), m = { name: 'wheels', panes, t: 0, w: [] };
+  for (let i = 0; i < nw; i++) m.w.push({ c: new T.Vector3(), home: new T.Vector3(), start: new T.Vector3(), aim: new T.Vector3(), axis: new T.Vector3(1, 0, 0), fwd: new T.Vector3(0, 0, 1), spin: Math.random() * TAU, t0: 2.1 + i * 0.6, t1: 0, dur: 3, side: i % 2 ? 1 : -1, r: 6.2, thrown: false, hit: false, done: false, armed: false });
+  // where each wheel spins up: beside the body a third of the way along, toward her
+  const homeOf = (i, out) => {
+    const sp = DRG.spine, j = 18 * 3, her = G.flight.position;
+    let fx = her.x - sp[j], fz = her.z - sp[j + 2]; const l = Math.hypot(fx, fz) || 1; fx /= l; fz /= l;
+    const o = (i - (nw - 1) / 2) * 17;
+    return out.set(sp[j] + fx * 12 - fz * o, sp[j + 1] + 10 + (i % 2) * 5, sp[j + 2] + fz * 12 + fx * o);
+  };
+  for (let i = 0; i < nw; i++) homeOf(i, m.w[i].c);
+  panes.forEach((p, k) => paneGo(p, m, k, 0.035 * k, 1.0 + 0.3 * Math.random(), (Math.random() - 0.5) * 8, 6 + Math.random() * 6, (Math.random() - 0.5) * 8));
+  wyrmSound('peel', DRG.spine[54], DRG.spine[56], 0.9, { n: 12 });
+  m.slot = (k, c, q) => {
+    const i = Math.floor(k / per), j = k % per, w = m.w[i], ax = w.axis;
+    let ux = -ax.z, uz = ax.x; let ul = Math.hypot(ux, uz);
+    if (ul < 1e-4) { ux = 1; uz = 0; ul = 1; }
+    ux /= ul; uz /= ul;
+    const vx = ax.y * uz, vy = ax.z * ux - ax.x * uz, vz = -ax.y * ux;            // axis × u
+    const a = w.spin + (j / per) * TAU, ca = Math.cos(a), sa = Math.sin(a);
+    const rx = ux * ca + vx * sa, ry = vy * sa, rz = uz * ca + vz * sa;           // out from the hub
+    const rr = Math.max(1.5, w.r - panes[k].size * 0.25);
+    c.set(w.c.x + rx * rr, w.c.y + ry * rr, w.c.z + rz * rr);
+    frameQ(q, rx, ry, rz, ax.x, ax.y, ax.z);                                      // points out: the teeth of a saw
+  };
+  m.update = (dt) => {
+    m.t += dt;
+    const her = G.flight.position;
+    for (let i = 0; i < nw; i++) {
+      const w = m.w[i];
+      homeOf(i, w.home);
+      if (!w.thrown) {
+        // spinning up with its face to her, a rose window turning faster and faster
+        w.c.lerp(w.home, 1 - Math.exp(-dt * 4));
+        w.spin += lerp(0.6, 13, smooth(0.8, w.t0, m.t)) * dt;
+        const fx = her.x - w.c.x, fz = her.z - w.c.z, fl = Math.hypot(fx, fz) || 1;
+        w.axis.set(fx / fl, 0, fz / fl);
+        for (let j = 0; j < per; j++) { const p = panes[i * per + j]; if (p.mode === PM_HOLD) p.glow = Math.max(p.glow, 0.3 * smooth(w.t0 - 1, w.t0, m.t)); }
+        if (!w.armed && m.t > w.t0 - 1.2) { w.armed = true; wyrmSound('whirr', w.c.x, w.c.z, 0.8, { dur: 5 }); }
+        if (m.t >= w.t0) {
+          w.thrown = true; w.start.copy(w.c); w.t1 = m.t;
+          // aimed where she will be when it gets there: halfway round its loop
+          const V = DRG.herV; let lead = clamp(w.start.distanceTo(her) / 24, 2.4, 4.6) / 2;
+          w.aim.set(her.x + V.x * lead, her.y + V.y * lead, her.z + V.z * lead);
+          w.dur = clamp(w.start.distanceTo(w.aim) / 24, 2.4, 4.6); lead = w.dur / 2;
+          w.aim.set(her.x + V.x * lead, her.y + V.y * lead, her.z + V.z * lead);
+        }
+        continue;
+      }
+      if (w.done) continue;
+      // out through where she was, round in a loop, and back
+      const s = clamp01((m.t - w.t1) / w.dur), dx = w.aim.x - w.start.x, dy = w.aim.y - w.start.y, dz = w.aim.z - w.start.z, L = Math.hypot(dx, dz) || 1;
+      const out = Math.sin(Math.PI * s), side = Math.sin(TAU * s) * 0.4 * L * w.side, px = w.c.x, py = w.c.y, pz = w.c.z;
+      const hb = smooth(0.5, 1, s);                                                // out from where it was thrown; back to where the body is now
+      w.c.set(lerp(w.start.x, w.home.x, hb) + dx * out - dz / L * side, lerp(w.start.y, w.home.y, hb) + dy * out, lerp(w.start.z, w.home.z, hb) + dz * out + dx / L * side);
+      w.c.y = Math.max(w.c.y, landHeight(w.c.x, w.c.z) + w.r + 1);
+      w.fwd.set(w.c.x - px, w.c.y - py, w.c.z - pz);
+      const fl = w.fwd.length();
+      if (fl > 1e-4) { w.fwd.multiplyScalar(1 / fl); _wy.c.set(-w.fwd.z, 0.35 * w.side, w.fwd.x).normalize(); w.axis.lerp(_wy.c, 1 - Math.exp(-dt * 5)).normalize(); }   // it cuts on its edge
+      w.spin += 15 * dt;
+      const hx = her.x - w.c.x, hy = her.y - w.c.y, hz = her.z - w.c.z, along = hx * w.axis.x + hy * w.axis.y + hz * w.axis.z;
+      const rad = Math.sqrt(Math.max(0, hx * hx + hy * hy + hz * hz - along * along));
+      if (!w.hit && Math.abs(along) < 2.4 && rad < w.r + 2.5) { w.hit = true; dragonKnock(w.fwd.x, w.fwd.y + 0.25, w.fwd.z, 0.6, 'wheel'); }
+      if (s >= 1) {
+        w.done = true;
+        for (let j = 0; j < per; j++) { const p = panes[i * per + j]; if (p.owner === m) paneBack(p, j * 0.03, 0.8 + Math.random() * 0.3); }
+        wyrmSound('clatter', w.c.x, w.c.z, 0.7);
+      }
+    }
+    if (m.t > 16) wyrmRecall(m, 0.3, 1.2);
+    return m.t > 2.5 && wyrmAllHome(m);
+  };
+  return m;
+}
+
+// ---------------------------------------------------------------- dragonflies
+function moveDragonflies() {
+  wyrmScratch();
+  const pool = wyrmPick((p) => p.region === 1, 80, (p) => p.bone), nf = Math.min(20, Math.floor(pool.length / 4));
+  if (nf < 5) return null;
+  const panes = pool.slice(0, nf * 4), m = { name: 'dragonflies', panes, t: 0, f: [], rear: 0.1, called: false };
+  for (let i = 0; i < nf; i++) {
+    const a = panes[i * 4].asm;
+    m.f.push({
+      p: new T.Vector3((a[0] + a[3] + a[6]) / 3, (a[1] + a[4] + a[7]) / 3 + 2, (a[2] + a[5] + a[8]) / 3), v: new T.Vector3(0, 6, 0), fwd: new T.Vector3(0, 0, 1), up: new T.Vector3(0, 1, 0),
+      ph: Math.random() * TAU, rad: 10 + Math.random() * 9, w: (Math.random() < 0.5 ? -1 : 1) * (0.9 + Math.random() * 0.7), h: -3 + Math.random() * 10, dive: 4.4 + i * 0.36, diving: 0, dove: false, hit: false,
+    });
+  }
+  panes.forEach((p, k) => paneGo(p, m, k, 0.02 * k, 0.6 + 0.3 * Math.random(), 0, 3, 0));
+  wyrmSound('peel', m.f[0].p.x, m.f[0].p.z, 0.7, { n: 10 });
+  audioGlass('flutter', 0.55, { dur: 9.5, delay: 0.8 });
+  m.slot = (k, c, q) => {
+    const fl = m.f[k >> 2], j = k & 3, fore = j < 2, side = j & 1 ? 1 : -1, f = fl.fwd, u = fl.up;
+    const rx = f.y * u.z - f.z * u.y, ry = f.z * u.x - f.x * u.z, rz = f.x * u.y - f.y * u.x;          // its right
+    const flap = 0.55 * Math.sin(m.t * TAU * 5.5 + fl.ph + (fore ? 0 : 1.3)) + 0.12, sweep = fore ? 0.22 : -0.3, cf = Math.cos(flap), sf = Math.sin(flap);
+    // a wing: out to its side, swept forward or back, lifted by the beat
+    let wx = rx * side * cf + u.x * sf + f.x * sweep, wy = ry * side * cf + u.y * sf + f.y * sweep, wz = rz * side * cf + u.z * sf + f.z * sweep;
+    const wl = Math.hypot(wx, wy, wz) || 1; wx /= wl; wy /= wl; wz /= wl;
+    const off = fore ? 0.7 : -0.6, reach = panes[k].size * 0.34;
+    c.set(fl.p.x + f.x * off + wx * reach, fl.p.y + f.y * off + wy * reach, fl.p.z + f.z * off + wz * reach);
+    frameQ(q, wx, wy, wz, u.x * cf - rx * side * sf, u.y * cf - ry * side * sf, u.z * cf - rz * side * sf);
+  };
+  m.update = (dt) => {
+    m.t += dt;
+    const her = G.flight.position, home = m.t > 9.6;
+    for (const fl of m.f) {
+      const px = fl.p.x, py = fl.p.y, pz = fl.p.z;
+      if (fl.diving > 0) {
+        fl.diving -= dt;
+        if (fl.diving > 0.5) { _wy.b.set(her.x - fl.p.x, her.y - fl.p.y, her.z - fl.p.z).normalize().multiplyScalar(42); fl.v.lerp(_wy.b, 1 - Math.exp(-dt * 2)); }
+      }
+      else {
+        let tx, ty, tz;
+        if (home) { const h = wyrmHead(_wy.a); tx = h.x; ty = h.y + 6; tz = h.z; }
+        else { const a = fl.ph + m.t * fl.w; tx = her.x + Math.cos(a) * fl.rad; ty = her.y + fl.h + 2.5 * Math.sin(m.t * 1.7 + fl.ph); tz = her.z + Math.sin(a) * fl.rad; }
+        const dx = tx - fl.p.x, dy = ty - fl.p.y, dz = tz - fl.p.z, d = Math.hypot(dx, dy, dz) || 1, sp = Math.min(30, d * 2.4);
+        _wy.b.set(dx / d * sp + (vnoise2(m.t * 2.1, fl.ph, 31) - 0.5) * 10, dy / d * sp + (vnoise2(m.t * 2.3, fl.ph + 5, 37) - 0.5) * 6, dz / d * sp + (vnoise2(m.t * 1.9, fl.ph + 9, 41) - 0.5) * 10);
+        fl.v.lerp(_wy.b, 1 - Math.exp(-dt * 3.2));
+        if (!fl.dove && !home && m.t >= fl.dive) {
+          // a dart at where she is going, half allowed for: a steady line is caught, a turn slips it
+          fl.dove = true; fl.diving = 0.85;
+          const lead = 0.5 * fl.p.distanceTo(her) / 42, V = DRG.herV;
+          fl.v.set(her.x + V.x * lead - fl.p.x, her.y + V.y * lead - fl.p.y, her.z + V.z * lead - fl.p.z).normalize().multiplyScalar(42);
+          wyrmSound('zip', fl.p.x, fl.p.z, 0.6);
+        }
+      }
+      fl.p.addScaledVector(fl.v, dt);
+      const g = landHeight(fl.p.x, fl.p.z) + 1.5; if (fl.p.y < g) { fl.p.y = g; if (fl.v.y < 0) fl.v.y = 0; }
+      if (fl.diving > 0 && !fl.hit && segDist3(her.x, her.y, her.z, px, py, pz, fl.p.x, fl.p.y, fl.p.z) < 1.8) { fl.hit = true; dragonKnock(fl.v.x, fl.v.y, fl.v.z, 0.3, 'dragonfly'); }
+      const vl = fl.v.length();
+      if (vl > 0.5) { _wy.c.copy(fl.v).multiplyScalar(1 / vl); fl.fwd.lerp(_wy.c, 1 - Math.exp(-dt * 8)).normalize(); }
+      fl.up.set(0, 1, 0).addScaledVector(fl.fwd, -fl.fwd.y).normalize();
+    }
+    if (m.t > 10.6 && !m.called) { m.called = true; wyrmRecall(m, 0.5, 1.0); }
+    return m.t > 2 && wyrmAllHome(m);
+  };
+  return m;
+}
+
+// ---------------------------------------------------------------- mirror cage
+// The faces of an icosahedron divided twice: 320 triangles on a ball, one for each pane that comes.
+function icoFaces() {
+  if (WYRM.faces) return WYRM.faces;
+  const g = (1 + Math.sqrt(5)) / 2, nrm = (v) => { const l = Math.hypot(v[0], v[1], v[2]); return [v[0] / l, v[1] / l, v[2] / l]; };
+  const V = [[-1, g, 0], [1, g, 0], [-1, -g, 0], [1, -g, 0], [0, -1, g], [0, 1, g], [0, -1, -g], [0, 1, -g], [g, 0, -1], [g, 0, 1], [-g, 0, -1], [-g, 0, 1]].map(nrm);
+  let F = [[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8], [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]];
+  for (let s = 0; s < 2; s++) {
+    const cache = new Map(), mid = (a, b) => {
+      const k = a < b ? a + ',' + b : b + ',' + a;
+      if (!cache.has(k)) { V.push(nrm([(V[a][0] + V[b][0]) / 2, (V[a][1] + V[b][1]) / 2, (V[a][2] + V[b][2]) / 2])); cache.set(k, V.length - 1); }
+      return cache.get(k);
+    };
+    const F2 = [];
+    for (const [a, b, c] of F) { const ab = mid(a, b), bc = mid(b, c), ca = mid(c, a); F2.push([a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]); }
+    F = F2;
+  }
+  WYRM.faces = F.map(([a, b, c]) => ({ c: nrm([V[a][0] + V[b][0] + V[c][0], V[a][1] + V[b][1] + V[c][1], V[a][2] + V[b][2] + V[c][2]]), a: V[a] }));
+  return WYRM.faces;
+}
+
+function moveCage() {
+  wyrmScratch();
+  const pool = wyrmPick((p) => p.region === 0, 300, null);
+  if (pool.length < 220) return null;
+  const her0 = G.flight.position, C = new T.Vector3().copy(her0);
+  C.y = Math.max(C.y, landHeight(C.x, C.z) + 15);
+  const m = { name: 'cage', panes: pool, t: 0, C, R: 64, rot: 0, faces: shuffle(icoFaces().slice()), sealed: false, trapped: false, burst: false, sang: false, slow: true, rear: 0.2 };
+  pool.forEach((p, k) => paneGo(p, m, k, Math.random() * 0.8, 1.7 + Math.random() * 0.8, (Math.random() - 0.5) * 30, 15 + Math.random() * 25, (Math.random() - 0.5) * 30));
+  wyrmSound('peel', DRG.x, DRG.z, 1, { n: 14 });
+  m.slot = (k, c, q) => {
+    const f = m.faces[k], cr = Math.cos(m.rot), sr = Math.sin(m.rot);
+    const dx = f.c[0] * cr + f.c[2] * sr, dy = f.c[1], dz = -f.c[0] * sr + f.c[2] * cr;
+    const ax = f.a[0] * cr + f.a[2] * sr, ay = f.a[1], az = -f.a[0] * sr + f.a[2] * cr;
+    c.set(m.C.x + dx * m.R, m.C.y + dy * m.R, m.C.z + dz * m.R);
+    frameQ(q, ax - dx, ay - dy, az - dz, -dx, -dy, -dz);                          // the mirrors face in
+  };
+  m.update = (dt) => {
+    m.t += dt; m.rot += dt * (0.25 + 0.5 * smooth(2.6, 5.4, m.t));
+    const her = G.flight.position;
+    if (m.t < 3.6) {
+      // while it gathers it follows her, a little behind; then it holds still and shuts
+      const V = DRG.herV; _wy.a.set(her.x + V.x * 0.6, Math.max(her.y + V.y * 0.6, landHeight(her.x, her.z) + 15), her.z + V.z * 0.6);
+      m.C.lerp(_wy.a, 1 - Math.exp(-dt * 1.6));
+    }
+    m.R = lerp(64, 13, smooth(2.6, 5.4, m.t)) + (m.t > 5.4 && m.t < 6.8 ? 0.8 * Math.sin((m.t - 5.4) * 10) : 0);
+    if (!m.sang && m.t > 2.4) { m.sang = true; wyrmSound('close', m.C.x, m.C.z, 1, { dur: 3.2 }); }
+    if (!m.sealed && m.R < 22) { m.sealed = true; m.trapped = her.distanceTo(m.C) < m.R + 1; wyrmSound('seal', m.C.x, m.C.z, 1); }
+    if (m.trapped && !m.burst && G.flight.mode === 'flying') {
+      // the walls hold her
+      const d = her.distanceTo(m.C), lim = Math.max(4, m.R - 2.5);
+      if (d > lim) { const k = lim / d; her.x = m.C.x + (her.x - m.C.x) * k; her.y = m.C.y + (her.y - m.C.y) * k; her.z = m.C.z + (her.z - m.C.z) * k; dragonKnock(m.C.x - her.x, m.C.y - her.y, m.C.z - her.z, 0.15, 'wall'); }
+    }
+    if (!m.burst) for (const p of m.panes) if (p.owner === m && p.mode === PM_HOLD) p.glow = Math.max(p.glow, 0.3 * smooth(4.4, 6.8, m.t));
+    if (!m.burst && m.t >= 6.8) {
+      m.burst = true;
+      for (const p of m.panes) {
+        if (p.owner !== m) continue;
+        const dx = p.c.x - m.C.x, dy = p.c.y - m.C.y, dz = p.c.z - m.C.z, d = Math.hypot(dx, dy, dz) || 1, v = 24 + Math.random() * 16;
+        paneFree(p, dx / d * v, dy / d * v + 5, dz / d * v, 4 + Math.random() * 6, 1.2 + Math.random() * 1.2); p.glow = 1;
+      }
+      wyrmSound('crash', m.C.x, m.C.z, 1);
+      if (m.trapped) { const d = her.distanceTo(m.C) || 1; dragonKnock((her.x - m.C.x) / d, 0.6, (her.z - m.C.z) / d, 1.0, 'cage'); }
+    }
+    return m.burst && m.t > 7.2;
+  };
+  return m;
+}
+
+// ---------------------------------------------------------------- whole-body shapes: shared parts
+// Fill a shape's places with the panes made for them: head panes where the shape has a head (or hilt),
+// the fins' long slivers where it has fingers or edges, the body's big panes everywhere else.
+function wyrmFill(L) {
+  const panes = DRG.pane.slice(), slotOf = new Int16Array(panes.length), slots = [], by = [[], [], []];
+  panes.forEach((p, k) => by[p.region].push(k));
+  const put = (list, places) => { shuffle(list); list.forEach((k, j) => { slotOf[k] = slots.length; slots.push(places[j % places.length]); }); };
+  put(by[0], L.body); put(by[1], L.fin); put(by[2], L.head);
+  return { panes, slotOf, slots };
+}
+// a frame (x across, y up, z forward) into a quaternion
+function basisQ(q, ax, ay, az, ux, uy, uz, fx, fy, fz) { _wy.m.set(ax, ux, fx, 0, ay, uy, fy, 0, az, uz, fz, 0, 0, 0, 0, 1); return q.setFromRotationMatrix(_wy.m); }
+
+// ---------------------------------------------------------------- great bird
+function birdLayout() {
+  if (WYRM.bird) return WYRM.bird;
+  const head = [], fin = [], body = [], SPAN = 50, ROOT = 3.4;
+  const le = (s) => 6 - 5.5 * s * s, te = (s) => -11 + 5 * Math.pow(s, 1.3);
+  for (const side of [-1, 1]) {
+    // the arm and hand: big panes, pointing back and a little out, like coverts
+    for (let i = 1; i <= 96; i++) {
+      const s = Math.pow(halton(i, 2), 0.85), u = halton(i, 3), x = ROOT + s * (SPAN * 0.82 - ROOT);
+      body.push({ p: [side * x, 0.35 * u - 0.2 * s, lerp(te(s), le(s), u)], x: [side * 0.3, 0, -1], n: [0, 1, 0], wing: side, s: x / SPAN });
+    }
+    // the fingers: the fins' slivers splayed at the wingtip
+    for (let k = 0; k < 24; k++) {
+      const a = 0.25 + (k / 23) * 1.0, fx = Math.cos(a), fz = -Math.sin(a), r = SPAN * 0.78 + (k % 3) * 1.2;
+      fin.push({ p: [side * (r + fx * 2.2), 0.1 + (k % 2) * 0.15, -2 + fz * 4], x: [side * fx, 0, fz], n: [0, 1, 0], wing: side, s: 0.95 });
+    }
+  }
+  // the body: a spindle from tail to neck, its panes pointing aft
+  for (let i = 1; body.length < 244; i++) {
+    const zt = halton(i, 2), th = halton(i, 3) * TAU, z = lerp(-18, 15, zt), r = 4.6 * Math.pow(Math.sin(Math.PI * (0.08 + 0.84 * zt)), 0.7), cx = Math.cos(th), cy = Math.sin(th);
+    body.push({ p: [cx * r, cy * r * 0.8, z], x: [0, 0, -1], n: [cx, cy, 0], wing: 0, s: 0 });
+  }
+  // the tail: a wedge, fanned
+  for (let i = 1; body.length < 300; i++) {
+    const u = halton(i, 2), v = halton(i, 3), z = lerp(-17, -35, u), hw = lerp(2.5, 10, u), x = lerp(-hw, hw, v);
+    body.push({ p: [x, 0, z], x: [x * 0.04, 0, -1], n: [0, 1, 0], wing: 0, s: 0 });
+  }
+  for (let k = 0; k < 32; k++) { const v = k / 31, x = lerp(-10.5, 10.5, v); fin.push({ p: [x, 0.05, -36.5 - Math.sin(v * Math.PI) * 1.5], x: [x * 0.06, 0, -1], n: [0, 1, 0], wing: 0, s: 0 }); }
+  // the head and the beak: the wyrm's own head panes
+  for (let i = 1; head.length < 100; i++) {
+    const u = halton(i, 2) * 2 - 1, th = halton(i, 3) * TAU, r = Math.sqrt(1 - u * u), nx = r * Math.cos(th), ny = u, nz = r * Math.sin(th);
+    head.push({ p: [nx * 3.4, ny * 3 + 1, 18 + nz * 3.6], x: [0, 0, 1], n: [nx, ny, nz], wing: 0, s: 0 });
+  }
+  for (let i = 1; head.length < 148; i++) {
+    const u = halton(i, 2), th = halton(i, 3) * TAU, z = 21 + u * 8, r = 1.6 * (1 - u);
+    head.push({ p: [Math.cos(th) * r, Math.sin(th) * r * 0.7 + 0.6, z], x: [0, 0, 1], n: [Math.cos(th), Math.sin(th), 0.3], wing: 0, s: 0 });
+  }
+  return (WYRM.bird = { head, fin, body, le, te, SPAN, ROOT });
+}
+
+function moveBird() {
+  wyrmScratch();
+  if (DRG.pane.some((p) => p.mode !== PM_ON)) return null;
+  const L = birdLayout(), { panes, slotOf, slots } = wyrmFill(L), sp = DRG.spine, her0 = G.flight.position;
+  const mid = new T.Vector3(sp[75], sp[76], sp[77]);
+  const m = {
+    name: 'bird', whole: true, panes, slots, slotOf, t: 0, phase: 'vortex', mid, top: new T.Vector3(mid.x, mid.y + 58, mid.z),
+    B: new T.Vector3(), F: new T.Vector3(0, 0, 1), U: new T.Vector3(0, 1, 0), Lf: new T.Vector3(1, 0, 0), speed: 12, bank: 0, flap: 0, sweep: 0, beat: -1,
+    leg: 'pass', legT: 0, dir: Math.random() < 0.5 ? -1 : 1, hit: false, t0: 0,
+  };
+  m.B.copy(m.top); m.F.set(her0.x - mid.x, 0, her0.z - mid.z).normalize();
+  DRG.frozen = true; DRG.lastWhole = UP.clock;
+  // the tail lifts first and the head last: a spiral of glass climbing off the lattice
+  panes.map((p, k) => k).sort((a, b) => panes[a].bone - panes[b].bone).forEach((k, j) => paneGo(panes[k], m, k, 0.5 + (j / panes.length) * 1.1, 1.0 + Math.random() * 0.5, (Math.random() - 0.5) * 8, 8 + Math.random() * 10, (Math.random() - 0.5) * 8));
+  wyrmSound('gather', mid.x, mid.z, 1, { dur: 3.2 });
+  m.slot = (k, c, q) => {
+    if (m.phase === 'vortex') {
+      const h = 10 + (k / panes.length) * 50, a = k * 2.399 + m.t * 2.4, r = 12 + 6 * Math.sin(k * 0.7 + m.t);
+      c.set(m.mid.x + Math.cos(a) * r, m.mid.y + h, m.mid.z + Math.sin(a) * r);
+      frameQ(q, -Math.sin(a), 0.4, Math.cos(a), Math.cos(a), 0, Math.sin(a));
+      return;
+    }
+    const s = m.slots[m.slotOf[k]];
+    let px = s.p[0], py = s.p[1], pz = s.p[2], xx = s.x[0], xy = s.x[1], xz = s.x[2], nx = s.n[0], ny = s.n[1], nz = s.n[2];
+    if (s.wing) {
+      // the wing beats about its shoulder (the outer wing more), and sweeps back in the dive
+      const th = m.flap * (0.55 + 0.75 * s.s) * s.wing, ct = Math.cos(th), st = Math.sin(th), ox = px - s.wing * L.ROOT;
+      let rx = ox * ct - py * st; py = ox * st + py * ct;
+      let t1 = xx * ct - xy * st; xy = xx * st + xy * ct; xx = t1;
+      t1 = nx * ct - ny * st; ny = nx * st + ny * ct; nx = t1;
+      const ps = m.sweep * s.wing, cp = Math.cos(ps), spn = Math.sin(ps);
+      t1 = rx * cp + pz * spn; pz = -rx * spn + pz * cp; rx = t1;
+      t1 = xx * cp + xz * spn; xz = -xx * spn + xz * cp; xx = t1;
+      t1 = nx * cp + nz * spn; nz = -nx * spn + nz * cp; nx = t1;
+      px = rx + s.wing * L.ROOT;
+    }
+    const B = m.B, F = m.F, U = m.U, Lf = m.Lf;
+    c.set(B.x + Lf.x * px + U.x * py + F.x * pz, B.y + Lf.y * px + U.y * py + F.y * pz, B.z + Lf.z * px + U.z * py + F.z * pz);
+    frameQ(q, Lf.x * xx + U.x * xy + F.x * xz, Lf.y * xx + U.y * xy + F.y * xz, Lf.z * xx + U.z * xy + F.z * xz, Lf.x * nx + U.x * ny + F.x * nz, Lf.y * nx + U.y * ny + F.y * nz, Lf.z * nx + U.z * ny + F.z * nz);
+  };
+  DRG.gemForm = (pos, quat) => {
+    if (m.phase === 'vortex') { pos.copy(m.top); basisQ(quat, m.F.z, 0, -m.F.x, 0, 1, 0, m.F.x, 0, m.F.z); return true; }
+    pos.copy(m.B).addScaledVector(m.F, 17.5).addScaledVector(m.U, -2.6);
+    basisQ(quat, m.Lf.x, m.Lf.y, m.Lf.z, m.U.x, m.U.y, m.U.z, m.F.x, m.F.y, m.F.z);
+    return true;
+  };
+  m.update = (dt) => {
+    m.t += dt;
+    const her = G.flight.position;
+    if (m.phase === 'vortex') {
+      if (m.t > 0.6) DRG.latWant = 0;
+      for (const p of panes) if (p.mode === PM_HOLD) p.glow = Math.max(p.glow, 0.25);
+      if (m.t >= 3.0) {
+        m.phase = 'form'; m.t0 = m.t;
+        m.F.set(her.x - m.top.x, 0, her.z - m.top.z).normalize();
+        for (let k = 0; k < panes.length; k++) paneGo(panes[k], m, k, Math.random() * 0.4, 1.3 + Math.random() * 0.5, (Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12);
+      }
+      return false;
+    }
+    const ft = m.t - m.t0;
+    if (ft > 1.7) {
+      // over her, round her, and through her
+      let tx, ty, tz;
+      const ahead = (her.x - m.B.x) * m.F.x + (her.y - m.B.y) * m.F.y + (her.z - m.B.z) * m.F.z;
+      if (m.leg === 'pass') { tx = her.x; ty = her.y + 18; tz = her.z; if ((ahead < 0 && Math.hypot(her.x - m.B.x, her.z - m.B.z) < 70) || m.legT > 7) { m.leg = 'circle'; m.legT = 0; } }
+      else if (m.leg === 'circle') {
+        const a = Math.atan2(m.B.x - her.x, m.B.z - her.z) + 0.55 * m.dir; tx = her.x + Math.sin(a) * 120; ty = her.y + 30; tz = her.z + Math.cos(a) * 120;
+        if (m.legT > 6) { m.leg = 'dive'; m.legT = 0; wyrmSound('dive', m.B.x, m.B.z, 1, { dur: 2.2 }); }
+      } else if (m.leg === 'dive') { tx = her.x; ty = her.y; tz = her.z; if ((m.legT > 1 && ahead < -20) || m.legT > 5) { m.leg = 'out'; m.legT = 0; } }
+      else {
+        tx = m.B.x + m.F.x * 50; ty = m.B.y + 30; tz = m.B.z + m.F.z * 50;
+        if (m.legT > 1.3) {
+          // it bursts into its glass, which rains down and finds its way home
+          for (const p of panes) if (p.owner === m) {
+            const dx = p.c.x - m.B.x, dy = p.c.y - m.B.y, dz = p.c.z - m.B.z, d = Math.hypot(dx, dy, dz) || 1, v = 8 + Math.random() * 14, k = m.speed * 0.5;
+            paneFree(p, m.F.x * k + dx / d * v, m.F.y * k + dy / d * v + 4, m.F.z * k + dz / d * v, 3 + Math.random() * 6, 1.0 + Math.random() * 1.6); p.glow = 1;
+          }
+          wyrmSound('crash', m.B.x, m.B.z, 1); wyrmSound('rain', m.B.x, m.B.z, 0.7, { dur: 2.2, delay: 0.3 });
+          return true;
+        }
+      }
+      m.legT += dt;
+      const yaw0 = Math.atan2(m.F.x, m.F.z);
+      _wy.a.set(tx - m.B.x, ty - m.B.y, tz - m.B.z).normalize();
+      m.F.lerp(_wy.a, 1 - Math.exp(-dt * (m.leg === 'dive' ? 1.6 : 0.75))).normalize();
+      const yawRate = wrapPi(Math.atan2(m.F.x, m.F.z) - yaw0) / Math.max(dt, 1e-4);
+      m.bank = damp(m.bank, clamp(-yawRate * 1.3, -0.75, 0.75), 2, dt);
+      m.speed = damp(m.speed, m.leg === 'dive' ? 46 : 30, 1.2, dt);
+      m.B.addScaledVector(m.F, m.speed * dt);
+      const g = landHeight(m.B.x, m.B.z) + 14; if (m.B.y < g) m.B.y = g;
+    }
+    // its frame: forward, the world's up rolled by its bank, and its left
+    _wy.b.set(0, 1, 0).addScaledVector(m.F, -m.F.y).normalize();
+    m.Lf.crossVectors(_wy.b, m.F).normalize();
+    m.U.copy(_wy.b).multiplyScalar(Math.cos(m.bank)).addScaledVector(m.Lf, Math.sin(m.bank)).normalize();
+    m.Lf.crossVectors(m.U, m.F).normalize();
+    // the wingbeat
+    const beating = m.leg !== 'dive';
+    m.flap = beating ? 0.45 * Math.sin(ft * TAU / 2.3) : damp(m.flap, -0.12, 3, dt);
+    m.sweep = damp(m.sweep, m.leg === 'dive' ? 0.65 : 0, 3, dt);
+    if (beating && ft > 0.3) { const ph = Math.floor(ft / 2.3 + 0.25); if (ph !== m.beat) { m.beat = ph; wyrmSound('wing', m.B.x, m.B.z, 1); } }
+    // anything inside its shape is struck
+    if (!m.hit && ft > 1.7) {
+      const rx = her.x - m.B.x, ry = her.y - m.B.y, rz = her.z - m.B.z;
+      const lx = rx * m.Lf.x + ry * m.Lf.y + rz * m.Lf.z, ly = rx * m.U.x + ry * m.U.y + rz * m.U.z, lz = rx * m.F.x + ry * m.F.y + rz * m.F.z;
+      const ax = Math.abs(lx), s = clamp01((ax - L.ROOT) / (L.SPAN - L.ROOT));
+      const inWing = ax > L.ROOT && ax < L.SPAN * 0.92 && lz < L.le(s) + 2 && lz > L.te(s) - 3, inBody = ax < 6 && lz > -37 && lz < 29;
+      if (Math.abs(ly - (ax > L.ROOT ? Math.sin(m.flap) * (ax - L.ROOT) : 0)) < 6 && (inWing || inBody)) { m.hit = true; dragonKnock(m.F.x, m.F.y + 0.3, m.F.z, 0.85, 'bird'); }
+    }
+    return false;
+  };
+  return m;
+}
+
+// ---------------------------------------------------------------- glass sword
+function swordLayout() {
+  if (WYRM.sword) return WYRM.sword;
+  const LEN = 100, head = [], fin = [], body = [];
+  const hw = (y) => (y < 84 ? 4.9 - 1.3 * (y / 84) : 3.6 * (1 - (y - 84) / 16));
+  // the blade: both faces of it
+  for (const face of [1, -1]) for (let i = 1; i <= 150; i++) {
+    const y = 1 + halton(i, 2) * (LEN - 2), u = halton(i, 3) * 2 - 1;
+    body.push({ p: [u * hw(y) * 0.9, y, face * 0.5], x: [0, 1, 0], n: [0, 0, face] });
+  }
+  // its edges: the fins' slivers, all pointing to the tip
+  for (let k = 0; k < 80; k++) { const side = k & 1 ? 1 : -1, y = 2 + ((k >> 1) / 39) * (LEN - 5); fin.push({ p: [side * hw(y), y, 0], x: [side * 0.12, 1, 0], n: [0, 0, 1] }); }
+  // the guard, swept toward the blade at its ends; the grip; the pommel
+  for (let i = 1; head.length < 100; i++) { const u = halton(i, 2) * 2 - 1, v = halton(i, 3), face = i & 1 ? 1 : -1; head.push({ p: [u * 15, -3.6 + v * 3.6 + 2.2 * u * u, face * 0.9], x: [Math.sign(u) || 1, 0, 0], n: [0, 0, face] }); }
+  for (let i = 1; head.length < 130; i++) { const y = -4 - halton(i, 2) * 13, th = halton(i, 3) * TAU; head.push({ p: [Math.cos(th) * 1.5, y, Math.sin(th) * 1.5], x: [0, -1, 0], n: [Math.cos(th), 0, Math.sin(th)] }); }
+  for (let i = 1; head.length < 148; i++) { const u = halton(i, 2) * 2 - 1, th = halton(i, 3) * TAU, r = Math.sqrt(1 - u * u); head.push({ p: [r * Math.cos(th) * 2.6, -19.5 + u * 2.6, r * Math.sin(th) * 2.6], x: [0, -1, 0], n: [r * Math.cos(th), u, r * Math.sin(th)] }); }
+  return (WYRM.sword = { head, fin, body, LEN });
+}
+
+function moveSword() {
+  wyrmScratch();
+  if (DRG.pane.some((p) => p.mode !== PM_ON)) return null;
+  const L = swordLayout(), { panes, slotOf, slots } = wyrmFill(L), sp = DRG.spine, her0 = G.flight.position;
+  const mid = new T.Vector3(sp[75], sp[76], sp[77]);
+  const m = {
+    name: 'sword', whole: true, panes, slots, slotOf, t: 0, mid, H: new T.Vector3(mid.x, mid.y + 14, mid.z), D: new T.Vector3(0, 1, 0), N: new T.Vector3(), N0: new T.Vector3(),
+    alt: 0, phi0: 0, phi: 0, dir: Math.random() < 0.5 ? -1 : 1, hit: false, sang: false, aimed: false, swung: false, h0: 0, ground: 0,
+  };
+  m.N.set(her0.x - mid.x, 0, her0.z - mid.z).normalize(); m.N0.copy(m.N);
+  DRG.frozen = true; DRG.lastWhole = UP.clock;
+  panes.map((p, k) => k).sort((a, b) => panes[a].bone - panes[b].bone).forEach((k, j) => paneGo(panes[k], m, k, 0.4 + (j / panes.length) * 1.2, 1.2 + Math.random() * 0.5, (Math.random() - 0.5) * 10, 6 + Math.random() * 10, (Math.random() - 0.5) * 10));
+  wyrmSound('gather', mid.x, mid.z, 1, { dur: 3 });
+  m.slot = (k, c, q) => {
+    const s = m.slots[m.slotOf[k]], D = m.D, N = m.N;
+    const Wx = D.y * N.z - D.z * N.y, Wy = D.z * N.x - D.x * N.z, Wz = D.x * N.y - D.y * N.x;           // across the blade
+    const px = s.p[0], py = s.p[1], pz = s.p[2];
+    c.set(m.H.x + Wx * px + D.x * py + N.x * pz, m.H.y + Wy * px + D.y * py + N.y * pz, m.H.z + Wz * px + D.z * py + N.z * pz);
+    frameQ(q, Wx * s.x[0] + D.x * s.x[1] + N.x * s.x[2], Wy * s.x[0] + D.y * s.x[1] + N.y * s.x[2], Wz * s.x[0] + D.z * s.x[1] + N.z * s.x[2],
+      Wx * s.n[0] + D.x * s.n[1] + N.x * s.n[2], Wy * s.n[0] + D.y * s.n[1] + N.y * s.n[2], Wz * s.n[0] + D.z * s.n[1] + N.z * s.n[2]);
+  };
+  DRG.gemForm = (pos, quat) => {
+    // the eyes are set in the guard
+    const D = m.D, N = m.N;
+    pos.copy(m.H).addScaledVector(D, -4.2).addScaledVector(N, 0.4);
+    basisQ(quat, D.y * N.z - D.z * N.y, D.z * N.x - D.x * N.z, D.x * N.y - D.y * N.x, D.x, D.y, D.z, N.x, N.y, N.z);
+    return true;
+  };
+  // the sword's pose from where it points (phi round, tilt from upright) and which way its flat faces
+  const pose = (phi, tilt, flat) => {
+    m.D.set(Math.sin(phi) * Math.sin(tilt), Math.cos(tilt), Math.cos(phi) * Math.sin(tilt));
+    m.N.copy(m.N0).lerp(_wy.a.set(0, 1, 0), flat);
+    m.N.addScaledVector(m.D, -m.N.dot(m.D)).normalize();
+  };
+  m.update = (dt) => {
+    m.t += dt;
+    const her = G.flight.position, t = m.t, LEN = L.LEN;
+    if (t > 0.5) DRG.latWant = 0;
+    if (t < 3.2) {
+      // gathering upright over the body, its face turning to her
+      m.N0.set(her.x - m.mid.x, 0, her.z - m.mid.z).normalize();
+      m.H.set(m.mid.x, m.mid.y + 14 + 6 * smooth(0, 3.2, t), m.mid.z); pose(0, 0, 0);
+    } else if (t < 4.8) {
+      // it stands over the moor and sings; its edges kindle
+      if (!m.sang) { m.sang = true; wyrmSound('sing', m.mid.x, m.mid.z, 1, { dur: 3.2 }); }
+      m.N0.set(her.x - m.mid.x, 0, her.z - m.mid.z).normalize();
+      m.H.y = m.mid.y + 20 + 2 * Math.sin((t - 3.2) * 2); pose(0, 0, 0);
+      for (const p of panes) if (p.region === 1 && p.owner === m) p.glow = Math.max(p.glow, 0.7 * smooth(3.4, 4.6, t));
+    } else if (t < 6.1) {
+      // it lies down at her height, drawn back for the sweep
+      if (!m.aimed) {
+        m.aimed = true; m.alt = Math.max(her.y, landHeight(her.x, her.z) + 3); m.h0 = m.H.y; m.hx = m.H.x; m.hz = m.H.z;
+        // it steps toward her so that she is two-thirds of the way along the blade
+        const dx = her.x - m.mid.x, dz = her.z - m.mid.z, d = Math.hypot(dx, dz) || 1, k = Math.max(0, d - LEN * 0.62) / d;
+        m.px = m.mid.x + dx * k; m.pz = m.mid.z + dz * k;
+        m.phi0 = Math.atan2(her.x - m.px, her.z - m.pz) - m.dir * 1.45;
+      }
+      const u = smooth(4.8, 6.1, t);
+      m.H.set(lerp(m.hx, m.px, u), lerp(m.h0, m.alt, u), lerp(m.hz, m.pz, u)); pose(m.phi0, u * Math.PI / 2, u);
+      for (const p of panes) if (p.region === 1 && p.owner === m) p.glow = Math.max(p.glow, 0.8);
+    } else if (t < 7.5) {
+      // the sweep
+      if (!m.swung) { m.swung = true; wyrmSound('swing', m.mid.x, m.mid.z, 1, { dur: 1.4 }); m.phi = m.phi0; }
+      const prev = m.phi; m.phi = m.phi0 + m.dir * 2.9 * smooth(6.1, 7.5, t);
+      m.H.set(m.px, m.alt, m.pz); pose(m.phi, Math.PI / 2, 1);
+      if (!m.hit) {
+        const rx = her.x - m.H.x, rz = her.z - m.H.z, r = Math.hypot(rx, rz), b = Math.atan2(rx, rz);
+        const a0 = wrapPi(b - prev) * m.dir, a1 = wrapPi(b - m.phi) * m.dir;
+        if (Math.abs(her.y - m.alt) < 6 && r > 5 && r < LEN + 3 && a0 >= -0.02 && a1 <= 0.02) {
+          m.hit = true; dragonKnock(Math.cos(m.phi) * m.dir, 0.3, -Math.sin(m.phi) * m.dir, 1.0, 'sword');
+        }
+      }
+    } else if (t < 8.6) {
+      // carried round, slowing, rising
+      const u = smooth(7.5, 8.6, t);
+      m.phi = m.phi0 + m.dir * (2.9 + 0.45 * u); m.H.set(lerp(m.px, m.mid.x, u), m.alt + 10 * u, lerp(m.pz, m.mid.z, u)); pose(m.phi, Math.PI / 2 - 0.7 * u, 1 - u);
+      m.ground = landHeight(m.mid.x, m.mid.z);
+    } else if (t < 9.6) {
+      // it turns point-down over the body and falls
+      const u = smooth(8.6, 9.2, t), fall = Math.pow(clamp01((t - 9.2) / 0.4), 2);
+      pose(m.phi, lerp(Math.PI / 2 - 0.7, Math.PI, u), 0);
+      const top = Math.max(m.alt + 10, m.ground + LEN + 25);
+      m.H.set(m.mid.x, lerp(lerp(m.alt + 10, top, u), m.ground + LEN - 12, fall), m.mid.z);
+    } else {
+      // into the moor, and it breaks
+      for (const p of panes) if (p.owner === m) {
+        const dx = p.c.x - m.mid.x, dz = p.c.z - m.mid.z, d = Math.hypot(dx, dz) || 1, v = 6 + Math.random() * 14;
+        paneFree(p, dx / d * v, 4 + Math.random() * 10, dz / d * v, 3 + Math.random() * 6, 1.2 + Math.random() * 1.6); p.glow = 1;
+      }
+      wyrmSound('thunk', m.mid.x, m.mid.z, 1); wyrmSound('crash', m.mid.x, m.mid.z, 1); wyrmSound('rain', m.mid.x, m.mid.z, 0.7, { dur: 2, delay: 0.3 });
+      return true;
+    }
+    return false;
+  };
+  return m;
+}
+
+const WYRM_MOVES = { lances: moveLances, wheels: moveWheels, dragonflies: moveDragonflies, cage: moveCage, bird: moveBird, sword: moveSword };
 
 // ============================================================================
 // 50 sky — sky dome, moon, clouds, and the light they give.
@@ -4767,6 +6078,20 @@ function setupDebug() {
     timeScale(x) { UP.timeScale = x; },
     // what a device that refuses the custom shaders gets (for testing that path)
     fallback() { fallbackGraphics(); return !!UP.graphicsFallback; },
+    // the wyrm: make it do a move now (lances, wheels, dragonflies, cage, bird, sword, shatter), and how it stands
+    wyrm(name) {
+      if (!DRG.ready) return 'not ready';
+      if (name === 'shatter') { dragonShatter(); return 'shatter'; }
+      if (DRG.move) { wyrmAbort(DRG.move); DRG.move = null; }
+      const make = WYRM_MOVES[name], m = make && make();
+      if (m) { DRG.move = m; DRG.everMoved = true; return m.name; }
+      return null;
+    },
+    wyrmInfo() {
+      const modes = [0, 0, 0, 0, 0]; let bad = 0;
+      for (const p of DRG.pane) { modes[p.mode]++; for (let k = 0; k < 9; k++) if (!isFinite(p.v9[k])) bad++; }
+      return { ready: DRG.ready, mood: DRG.mood, move: DRG.move && DRG.move.name, modes, bad, frozen: DRG.frozen, shatter: +DRG.shatter.toFixed(2), latFade: +DRG.latFade.toFixed(2), x: +DRG.x.toFixed(1), z: +DRG.z.toFixed(1), stats: DRG.stats, panes: DRG.pane.length };
+    },
     // for testing the controls: the input object, and where a world point lands across the screen (-1 left … +1 right)
     input: g.input, flight: g.flight,
     screenX(x, y, z) { g.camera.updateMatrixWorld(); return new T.Vector3(x, y, z).project(g.camera).x; },
@@ -4812,6 +6137,7 @@ function setupDebug() {
       for (const e of spec.deaths || []) playFoeDeath(kit, e.at, e.s);
       for (const e of spec.locks || []) playLock(kit, e.at);
       for (const e of spec.casts || []) playStockCast(kit, e.at, e.kind);
+      for (const e of spec.glass || []) playGlass(kit, e.at, e.g, e.s, e);
       if (spec.wind && spec.wind.length) { buildWind(kit); for (const w of spec.wind) { setWind(kit, w.at, w.v, w.at, w.low); setStorm(kit, w.at, w.storm || 0, w.gust === undefined ? 0.5 : w.gust, w.at); } }
       Object.assign(AP, keep);
       const buf = await ctx.startRendering();
