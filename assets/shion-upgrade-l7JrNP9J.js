@@ -31,10 +31,16 @@
  *   20 flight    flight model
  *   25 controls  left is left: the turn input and the look defaults
  *   30 camera    chase camera
- *   40 audio     wingbeats, wind
+ *   40 audio     wingbeats, wind, the storm, the summons' and crawlers' sounds
+ *   44 foes      the roach-centipedes: built, moved and drawn
+ *   46 aim       lock-on and the over-the-shoulder aim view
+ *   48 summon    the leap, the strike, and the camera that follows it
+ *   49 dragon    the mirror serpent: a spine for the sculpture, and its travel
  *   50 sky       sky dome, moon, clouds, image-based light
- *   60 land      terrain, stones, rocks, grass, water
- *   70 post      fog, depth of field, grade
+ *   58 world     the shape of the land (one function, in JavaScript and GLSL) and its baked maps
+ *   60 land      terrain, stones, rocks, grass, reeds, water, the light over the first stone
+ *   62 snow      the storm in the high basin: falling snow, pines, wind, light
+ *   70 post      fog, the storm's bank of cloud, depth of field, grade
  *   80 governor  sheds extras if the frame rate stays low
  *   90 debug     window.__violet.up
  * ========================================================================== */
@@ -44,7 +50,7 @@ let G = null;     // the game object
 let CTX = null;   // everything the bundle handed over
 
 const UP = {
-  version: '2026-12-07.2',
+  version: '2026-12-08.1',
   active: false,
   tier: null,
   errors: [],
@@ -163,17 +169,17 @@ const nextFrame = () => new Promise((r) => setTimeout(r, 0));
 function resolveTier(q, mobile) {
   const t = {
     low: {
-      name: 'low', terrainSeg: mobile ? 144 : 176, grass: mobile ? 7000 : 12000, grassRadius: 11, rocks: 110, water: true,
+      name: 'low', worldMap: 1024, terrainM: 64, reeds: mobile ? 5000 : 8000, reedRadius: 34, trees: 150, flakes: mobile ? 3500 : 6000, stormSteps: 5, terrainSeg: mobile ? 144 : 176, grass: mobile ? 7000 : 12000, grassRadius: 11, rocks: 110, water: true,
       dofTaps: 0, motionBlur: false, cloudOctaves: 3, motes: 0, envSize: 64, hillSeg: 96, sceneSamples: 0, ripples: true,
       stoneSeg: 28, shadowMap: mobile ? 1024 : 1024,
     },
     medium: {
-      name: 'medium', terrainSeg: mobile ? 176 : 224, grass: mobile ? 13000 : 30000, grassRadius: mobile ? 13 : 16, rocks: 220, water: true,
+      name: 'medium', worldMap: mobile ? 1024 : 2048, terrainM: mobile ? 64 : 96, reeds: mobile ? 8000 : 16000, reedRadius: mobile ? 38 : 46, trees: 280, flakes: mobile ? 6000 : 11000, stormSteps: 8, terrainSeg: mobile ? 176 : 224, grass: mobile ? 13000 : 30000, grassRadius: mobile ? 13 : 16, rocks: 220, water: true,
       dofTaps: mobile ? 0 : 8, motionBlur: !mobile, cloudOctaves: 4, motes: mobile ? 40 : 80, envSize: 128, hillSeg: 128, sceneSamples: mobile ? 0 : 4, ripples: true,
       stoneSeg: 40, shadowMap: mobile ? 1024 : 2048,
     },
     high: {
-      name: 'high', terrainSeg: 256, grass: 60000, grassRadius: 20, rocks: 380, water: true,
+      name: 'high', worldMap: 2048, terrainM: 128, reeds: 30000, reedRadius: 58, trees: 440, flakes: 18000, stormSteps: 12, terrainSeg: 256, grass: 60000, grassRadius: 20, rocks: 380, water: true,
       dofTaps: 14, motionBlur: true, cloudOctaves: 5, motes: 150, envSize: 256, hillSeg: 192, sceneSamples: 4, ripples: true,
       stoneSeg: 56, shadowMap: 2048,
     },
@@ -236,8 +242,13 @@ async function setupAll(rep) {
   await nextFrame();
   rep(0.86, 'Shaping the moor');
   stage('land', setupLand);
+  stage('snow', setupSnow);
   await nextFrame();
   rep(0.93, 'Letting the mist in');
+  stage('foes', setupFoes);
+  stage('aim', setupAim);
+  stage('summon', setupSummon);
+  stage('dragon', setupDragon);
   stage('post', setupPost);
   stage('frame', setupFrameHooks);
   stage('governor', setupGovernor);
@@ -264,7 +275,7 @@ function setupFrameHooks() {
   g.world.update = function (birdPos, camPos) {
     stockWorldUpdate(birdPos, camPos);
     const dt = UP.dt || 0.016;
-    try { updateSky(dt); updateLand(dt); updateWind(dt); } catch (e) { if (!UP.frameErr) { UP.frameErr = true; warn('frame', e); } }
+    try { updateSky(dt); updateLand(dt); updateSnow(dt); updateWind(dt); updateFoes(dt); updateAim(dt); updateDragon(dt); } catch (e) { if (!UP.frameErr) { UP.frameErr = true; warn('frame', e); } }
     if (DBG.orbit) dbgOrbit();
   };
 }
@@ -290,9 +301,13 @@ function fallbackGraphics() {
     if (SKY.mesh) SKY.mesh.visible = false;
     if (G.world.sky) G.world.sky.visible = true;
     if (LAND.grass) LAND.grass.mesh.visible = false;
+    if (LAND.reeds) LAND.reeds.mesh.visible = false;
+    if (STORM.flakes) STORM.flakes.mesh.visible = false;
     if (LAND.water) LAND.water.mesh.visible = false;
     const plain = (hex) => new T.MeshStandardMaterial({ color: hex, roughness: 0.95, metalness: 0 });
-    if (LAND.terrain) LAND.terrain.material = plain(0x2a2c26);
+    if (LAND.terrain) LAND.terrain.visible = false;           // the rings are shaped by their shader; without it they are flat
+    if (!LAND.plain) buildFallbackTerrain();
+    STORM.grid = null;                                        // the pines are not drawn, so they must not be in her way
     const stone = new T.MeshStandardMaterial({ color: 0xffffff, roughness: 0.92, metalness: 0, vertexColors: true });
     G.scene.traverse((o) => { if (o.isMesh && o.material === LAND.stoneMat) o.material = stone; });
   } catch (e) { warn('land fallback', e); }
@@ -830,12 +845,12 @@ const FP = {
   liftPulse: 0.34,        // m/s swing in climb rate across a wingbeat
   thrustPulse: 1.0,       // m/s² swing in acceleration across a wingbeat
   stallSpeed: 6.5,
-  ceiling: 120,
+  ceiling: 150,
   takeoffTimeScale: 0.92, // launch a touch slower: more mass
 };
 
 let _fe, _fv1, _fv2, _fq1;
-function flyEvent(kind, s) { FLY.events.push({ at: UP.clock, kind, s }); if (FLY.events.length > 24) FLY.events.shift(); }
+function flyEvent(kind, s, more) { FLY.events.push(Object.assign({ at: UP.clock, kind, s }, more)); if (FLY.events.length > 240) FLY.events.shift(); }
 function setQuatYPR(q, yaw, pitch, roll) { _fe.set(-pitch, yaw, roll, 'YXZ'); return q.setFromEuler(_fe); }
 
 function setupFlight() {
@@ -872,9 +887,6 @@ function setupFlight() {
   f.takeoffDuration = (tkClip.duration || 1.625) / FP.takeoffTimeScale;
   f.landDuration = raven.actions.Land.getClip().duration || 2.042;
 
-  // keep her out of the tarns: the floor is the higher of ground and water
-  const stockHeight = G.world.height.bind(G.world);
-  G.world.height = function (x, z) { const h = stockHeight(x, z); return LAND.waterLevel > -1e5 ? Math.max(h, LAND.waterLevel + 1.0) : h; };
 }
 
 function flyUpdate(dt, input) {
@@ -895,9 +907,9 @@ function flyUpdate(dt, input) {
   const steerYaw = steer * K.yawRate * speedTurn * (FP.turnDirect + (1 - FP.turnDirect) * aligned) * dt;
   f.yaw += steerYaw;
   f.yaw += input.mouseDX * K.mouseYaw;
-  // edge of the moor: lean for home before the hard wall at 210 m
-  const rad = Math.hypot(f.position.x, f.position.z);
-  if (rad > 178) f.yaw += wrapPi(Math.atan2(-f.position.x, -f.position.z) - f.yaw) * smooth(178, 206, rad) * 1.2 * dt;
+  // edge of the world: lean for home before the wall (the stock wall stood at 210 m)
+  const rad = Math.hypot(f.position.x, f.position.z), edge = WORLD.R;
+  if (rad > edge * 0.86) f.yaw += wrapPi(Math.atan2(-f.position.x, -f.position.z) - f.yaw) * smooth(edge * 0.86, edge * 0.985, rad) * 1.2 * dt;
 
   // ------------------------------------------------ pitch
   const lv = f.levelAssist ? 0.35 : 1;
@@ -922,7 +934,8 @@ function flyUpdate(dt, input) {
 
   // ------------------------------------------------ roll
   const otherYawRate = (wrapPi(f.yaw - yaw0) - steerYaw) / Math.max(dt, 1e-4);      // mouse + edge pull
-  const rollTarget = clamp(-steer * FP.bankMax - otherYawRate * 0.48, -1.05, 1.05);
+  const stormRoll = stormFlight(f, dt, now);                                        // a gust has her by one wing
+  const rollTarget = clamp(-steer * FP.bankMax - otherYawRate * 0.48 + stormRoll, -1.05, 1.05);
   f.roll = damp(f.roll, rollTarget, K.bankLerp * FP.rollRateScale, dt);
   const bankLoad = 1 / Math.cos(Math.min(Math.abs(f.roll), 1.1)) - 1;               // 0 level … ~1.2 at 63°
 
@@ -947,8 +960,8 @@ function flyUpdate(dt, input) {
 
   // ------------------------------------------------ climb and sink
   const gt = now * 0.33;
-  const gustK = 0.45 + 0.55 * smooth(8, 22, f.speed);
-  const gustLift = (vnoise2(gt, 3.1, 11) - 0.5) * 0.7 * gustK;
+  const gustK = (0.45 + 0.55 * smooth(8, 22, f.speed)) * (1 + 4.5 * STORM.at * (0.4 + 0.6 * STORM.gust));
+  const gustLift = (vnoise2(gt, 3.1, 11) - 0.5) * 0.7 * gustK + (vnoise2(now * 1.4, 6.6, 13) - 0.5) * 2.2 * STORM.at * STORM.gust;
   let vsTarget = flapW * (K.flapLift - 0.2) - (1 - flapW) * K.glideSink;           // stock values at the two ends
   vsTarget -= K.glideSink * 1.8 * smooth(9.5, 4.5, f.speed);                         // slow flight sinks
   vsTarget -= K.glideSink * 0.9 * bankLoad;                                          // a banked wing lifts less
@@ -969,7 +982,7 @@ function flyUpdate(dt, input) {
   const floor = f.heightAt(f.position.x, f.position.z);
   if (f.position.y < floor) { f.position.y = floor; FLY.vs = Math.max(FLY.vs, 0); }
   const p = Math.hypot(f.position.x, f.position.z);
-  if (p > 210) { f.position.x *= 210 / p; f.position.z *= 210 / p; }
+  if (p > WORLD.R) { f.position.x *= WORLD.R / p; f.position.z *= WORLD.R / p; }
 
   // ------------------------------------------------ what the rest of the game reads
   f.flap01 = damp(f.flap01, wantFlap ? 1 : 0, 5.5, dt);
@@ -983,8 +996,9 @@ function flyUpdate(dt, input) {
   FLY.pitchRate = damp(FLY.pitchRate, (f.pitch - pitch0) * idt, 8, dt);
   FLY.aoa = damp(FLY.aoa, 0.2 * smooth(15, 6, f.speed) + 0.22 * clamp(FLY.pitchRate, 0, 0.8) - 0.05 * BIRD.tuck, 5, dt);
   FLY.strokePitch = damp(FLY.strokePitch, clamp(flapW * 0.03 * pulse, -0.04, 0.07), 18, dt);
-  FLY.gustRoll = (vnoise2(gt * 1.3, 7.7, 5) - 0.5) * 0.07 * gustK;
-  FLY.gustPitch = (vnoise2(gt * 1.1, 1.9, 9) - 0.5) * 0.035 * gustK;
+  const gq = gt * (1 + 2.2 * STORM.at);                                             // the storm's air is quicker as well as rougher
+  FLY.gustRoll = (vnoise2(gq * 1.3, 7.7, 5) - 0.5) * 0.07 * gustK;
+  FLY.gustPitch = (vnoise2(gq * 1.1, 1.9, 9) - 0.5) * 0.035 * gustK;
 }
 
 // Take-off: the clip's own root motion (scaled to her new size) plus the stock
@@ -1114,7 +1128,7 @@ function setupCamera() {
   const chase = G.chase, cam = G.camera, S = BIRD.scale;
   _camV = new T.Vector3();
   CAM.fovBase = cam.fov; CAM.fov = cam.fov;
-  cam.near = 0.12; cam.far = 3600; cam.updateProjectionMatrix();     // distant hills need the room
+  cam.near = 0.12; cam.far = 9000; cam.updateProjectionMatrix();     // the mountains need the room
 
   chase.place = function (flight, spiritsOut) {
     const P = CAM.P;
@@ -1163,8 +1177,9 @@ function setupCamera() {
 
 function cameraPost(chase, dt, flight) {
   const cam = G.camera, P = CAM.P, t = UP.clock;
-  // keep the lens out of the water
-  if (LAND.waterLevel > -1e5 && cam.position.y < LAND.waterLevel + 0.35) cam.position.y = LAND.waterLevel + 0.35;
+  // keep the lens out of the water and above the ground (the stock clamp only knows the old moor)
+  const floor = Math.max(landHeight(cam.position.x, cam.position.z) + 0.45, LAND.waterLevel + 0.35);
+  if (cam.position.y < floor) cam.position.y = floor;
   // each downstroke presses the camera down a touch, then it floats back
   CAM.kick = damp(CAM.kick, 0, 7, dt);
   CAM.kickOut = damp(CAM.kickOut, CAM.kick, 14, dt);
@@ -1172,11 +1187,11 @@ function cameraPost(chase, dt, flight) {
   // lens: tighter on the perch, wider in a stoop
   const perched = flight.mode === 'perched';
   const summon = chase.blend || 0;
-  const target = CAM.fovBase + (perched ? P.fovPerch : 0) * (1 - summon) + P.fovStoop * smooth(18, 29, flight.speed) + 2 * BIRD.tuck;
-  CAM.fov = damp(CAM.fov, target, 2.6, dt);
+  const target = CAM.fovBase + (perched ? P.fovPerch : 0) * (1 - summon) + P.fovStoop * smooth(18, 29, flight.speed) + 2 * BIRD.tuck + AIM.P.fov * AIM.blend * (1 - summon) - 4 * summon;
+  CAM.fov = damp(CAM.fov, target, AIM.blend > 0.02 || summon > 0.02 ? 6 : 2.6, dt);
   if (Math.abs(cam.fov - CAM.fov) > 0.01) { cam.fov = CAM.fov; cam.updateProjectionMatrix(); }
   // hand-held breathing
-  const a = (perched ? P.swayPerch : P.swayFly * (0.5 + 0.5 * clamp01(flight.speed / 24))) * (1 - 0.7 * summon);
+  const a = (perched ? P.swayPerch : P.swayFly * (0.5 + 0.5 * clamp01(flight.speed / 24))) * (1 - 0.7 * summon) * (1 + 2.4 * STORM.cam * (0.3 + 0.7 * STORM.gust));
   cam.rotateX((vnoise2(t * 0.31, 0.5, 21) - 0.5) * 2 * a);
   cam.rotateY((vnoise2(t * 0.27, 4.5, 22) - 0.5) * 2 * a);
   cam.rotateZ((vnoise2(t * 0.19, 8.5, 23) - 0.5) * a);
@@ -1225,6 +1240,7 @@ const AP = {
   breath: 0.03,
   reverb: 0.12,
   wind: 1.0,
+  hiss: 0.07, strike: 0.5, crack: 1.4, squelch: 1.6, screech: 0.2, lock: 0.14, storm: 0.5,     // summons, foes, the aim tick
   limAt: -6,               // limiter threshold, dB
   limiter: 1,              // 0 switches the limiter off (measurement only)
 };
@@ -1442,6 +1458,10 @@ function buildWind(kit) {
   };
   kit.wind = { rush: mk('pink', 'bandpass', 0.55), low: mk('brown', 'lowpass', 0.5), grass: mk('white', 'bandpass', 0.8) };
   kit.wind.rush.f.frequency.value = 400; kit.wind.low.f.frequency.value = 160; kit.wind.grass.f.frequency.value = 3200;
+  // the storm in the high basin: its weight, the note it finds in the pass, a thin voice in the gusts, snow driven past her
+  // (most of it sits above 300 Hz on purpose: a phone speaker gives back nothing below that)
+  kit.storm = { body: mk('brown', 'lowpass', 0.6), rush: mk('pink', 'bandpass', 0.8), howl: mk('pink', 'bandpass', 2.2), whine: mk('pink', 'bandpass', 9), sleet: mk('white', 'highpass', 0.7) };
+  kit.storm.body.f.frequency.value = 200; kit.storm.rush.f.frequency.value = 800; kit.storm.howl.f.frequency.value = 500; kit.storm.whine.f.frequency.value = 1200; kit.storm.sleet.f.frequency.value = 4200;
 }
 function updateWind(dt) {
   if (!AUD.ready || !AUD.kit.wind) return;
@@ -1449,6 +1469,7 @@ function updateWind(dt) {
   const kit = AUD.kit, f = G.flight;
   const v = f.mode === 'perched' ? 0 : f.speed;
   setWind(kit, kit.ctx.currentTime, v, UP.clock, clamp01(1 - (f.position.y - LAND.groundUnder) / 9));
+  setStorm(kit, kit.ctx.currentTime, STORM.at, STORM.gust, UP.clock);
 }
 // v: airspeed, clock: game time (for gusts), low: 1 near the ground … 0 high up
 function setWind(kit, t, v, clock, low) {
@@ -1459,6 +1480,1009 @@ function setWind(kit, t, v, clock, low) {
   w.low.f.frequency.setTargetAtTime(120 + 9 * v, t, tc);
   // wind in the grass, heard when she is low and slow or on the stone
   w.grass.g.gain.setTargetAtTime(AP.wind * 0.014 * low * (0.35 + 0.65 * smooth(0.35, 0.8, gust)), t, 0.5);
+}
+
+// s: how deep in the storm she is, 0 … 1; gust: how hard it is blowing, 0 … 1
+function setStorm(kit, t, s, gust, clock) {
+  const w = kit.storm, tc = 0.3, k = AP.storm * s;
+  w.body.g.gain.setTargetAtTime(Math.max(1e-4, k * 0.34 * (0.5 + 0.8 * gust)), t, tc);
+  w.body.f.frequency.setTargetAtTime(150 + 170 * gust, t, tc);
+  w.rush.g.gain.setTargetAtTime(Math.max(1e-4, k * 0.5 * (0.35 + 0.65 * gust)), t, tc);
+  w.rush.f.frequency.setTargetAtTime(620 + 420 * gust, t, tc);
+  w.howl.g.gain.setTargetAtTime(Math.max(1e-4, k * 1.5 * (0.2 + 0.8 * Math.pow(gust, 1.3))), t, tc);
+  w.howl.f.frequency.setTargetAtTime(410 + 250 * gust + 80 * (vnoise2(clock * 0.9, 6.1, 47) - 0.5), t, tc);
+  w.whine.g.gain.setTargetAtTime(Math.max(1e-4, k * 1.6 * smooth(0.45, 0.95, gust)), t, tc);
+  w.whine.f.frequency.setTargetAtTime(1000 + 480 * gust + 170 * (vnoise2(clock * 1.7, 3.3, 53) - 0.5), t, 0.2);
+  w.sleet.g.gain.setTargetAtTime(Math.max(1e-4, k * 0.05 * (0.4 + 0.6 * gust)), t, tc);
+}
+
+// ---------------------------------------------------------------- summons and foes
+function audioAt() { return AUD.ready && AUD.kit.ctx.state === 'running' ? AUD.kit.ctx.currentTime + 0.004 : -1; }
+function audioHiss(delay, dur, s, pan) { flyEvent('hiss', s, { delay, dur, pan }); const t = audioAt(); if (t >= 0) playHiss(AUD.kit, t + delay, dur, s, pan); }
+function audioStrike(kind, s) { flyEvent('strike', s, { of: kind }); const t = audioAt(); if (t >= 0) playStrike(AUD.kit, t, s, kind); }
+function audioFoeDeath(s) { flyEvent('death', s); const t = audioAt(); if (t >= 0 && s > 0.02) playFoeDeath(AUD.kit, t + 0.02, s); }
+function audioLock() { flyEvent('lock', 1); const t = audioAt(); if (t >= 0) playLock(AUD.kit, t); }
+function panned(kit, node, pan) {
+  if (!pan || !kit.ctx.createStereoPanner) { node.connect(kit.bus); return; }
+  const p = kit.ctx.createStereoPanner(); p.pan.value = clamp(pan, -1, 1); node.connect(p); p.connect(kit.bus);
+}
+
+// A viper's hiss as it leaps: breath forced through a narrow gap. Bright noise with a peak that
+// climbs as it closes in, a flutter in the breath for rasp, cut off short where the strike lands.
+function playHiss(kit, t0, dur, s, pan) {
+  const ctx = kit.ctx, src = noiseSource(kit, 'white', t0, dur + 0.2);
+  const hp = ctx.createBiquadFilter(), pk = ctx.createBiquadFilter(), lp = ctx.createBiquadFilter(), am = ctx.createGain(), g = ctx.createGain();
+  hp.type = 'highpass'; hp.frequency.value = 2300; hp.Q.value = 0.7;
+  pk.type = 'peaking'; pk.Q.value = 1.4; pk.gain.value = 11; pk.frequency.setValueAtTime(4300, t0); pk.frequency.exponentialRampToValueAtTime(7400, t0 + dur);
+  lp.type = 'lowpass'; lp.frequency.value = 11000; lp.Q.value = 0.5;
+  const lfo = ctx.createOscillator(), depth = ctx.createGain();
+  lfo.type = 'triangle'; lfo.frequency.setValueAtTime(38, t0); lfo.frequency.linearRampToValueAtTime(64, t0 + dur); depth.gain.value = 0.22; am.gain.value = 0.78;
+  lfo.connect(depth); depth.connect(am.gain); lfo.start(t0); lfo.stop(t0 + dur + 0.2);
+  const A = AP.hiss * s;
+  g.gain.setValueAtTime(0.0001, t0); g.gain.linearRampToValueAtTime(A * 0.45, t0 + 0.03); g.gain.linearRampToValueAtTime(A, t0 + dur * 0.85); g.gain.setTargetAtTime(0.0001, t0 + dur, 0.025);
+  src.connect(hp); hp.connect(pk); pk.connect(lp); lp.connect(am); am.connect(g); panned(kit, g, pan);
+}
+
+// The strike. A whip of air as it lunges, then it lands: a hard edge, a knock with weight under it,
+// and — for a viper — the spit of breath that follows; for a fox, a soft gout of flame.
+function playStrike(kit, t0, s, kind) {
+  const ctx = kit.ctx, out = kit.bus, A = AP.strike * s;
+  { // the lunge
+    const ta = t0 - 0.05, src = noiseSource(kit, 'white', ta, 0.09), bp = ctx.createBiquadFilter(), g = ctx.createGain();
+    bp.type = 'bandpass'; bp.Q.value = 1.1; bp.frequency.setValueAtTime(900, ta); bp.frequency.exponentialRampToValueAtTime(5200, t0);
+    g.gain.setValueAtTime(0.0001, ta); g.gain.linearRampToValueAtTime(A * 0.5, t0 - 0.008); g.gain.linearRampToValueAtTime(0.0001, t0 + 0.012);
+    src.connect(bp); bp.connect(g); g.connect(out);
+  }
+  { // the edge
+    const src = noiseSource(kit, 'white', t0, 0.06), hp = ctx.createBiquadFilter(), g = ctx.createGain();
+    hp.type = 'highpass'; hp.frequency.value = 2500;
+    g.gain.setValueAtTime(0.0001, t0); g.gain.linearRampToValueAtTime(A * 0.55, t0 + 0.001); g.gain.setTargetAtTime(0.0001, t0 + 0.002, 0.006);
+    src.connect(hp); hp.connect(g); g.connect(out);
+  }
+  { // the knock
+    const src = noiseSource(kit, 'pink', t0, 0.3), bp = ctx.createBiquadFilter(), g = ctx.createGain();
+    bp.type = 'bandpass'; bp.Q.value = 0.9; bp.frequency.setValueAtTime(760, t0); bp.frequency.exponentialRampToValueAtTime(480, t0 + 0.1);
+    g.gain.setValueAtTime(0.0001, t0); g.gain.linearRampToValueAtTime(A * 2.6, t0 + 0.002); g.gain.setTargetAtTime(0.0001, t0 + 0.004, 0.04);
+    src.connect(bp); bp.connect(g); g.connect(out); g.connect(kit.reverbIn);
+  }
+  { // the weight
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = 'sine'; o.frequency.setValueAtTime(150, t0); o.frequency.exponentialRampToValueAtTime(52, t0 + 0.12);
+    g.gain.setValueAtTime(0, t0); g.gain.linearRampToValueAtTime(A * 0.8, t0 + 0.006); g.gain.setTargetAtTime(0, t0 + 0.01, 0.07);
+    o.connect(g); g.connect(out); o.start(t0); o.stop(t0 + 0.6);
+  }
+  if (kind === 'viper') { // the spit
+    const tb = t0 + 0.008, src = noiseSource(kit, 'white', tb, 0.7), hp = ctx.createBiquadFilter(), pk = ctx.createBiquadFilter(), g = ctx.createGain();
+    hp.type = 'highpass'; hp.frequency.value = 3000; hp.Q.value = 0.7;
+    pk.type = 'peaking'; pk.Q.value = 1.2; pk.gain.value = 10; pk.frequency.setValueAtTime(6400, tb); pk.frequency.exponentialRampToValueAtTime(4200, tb + 0.3);
+    g.gain.setValueAtTime(0.0001, tb); g.gain.linearRampToValueAtTime(AP.hiss * 1.9 * s, tb + 0.01); g.gain.setTargetAtTime(0.0001, tb + 0.02, 0.12);
+    src.connect(hp); hp.connect(pk); pk.connect(g); g.connect(out); g.connect(kit.reverbIn);
+  } else { // foxfire
+    const src = noiseSource(kit, 'pink', t0, 0.8), lp = ctx.createBiquadFilter(), g = ctx.createGain();
+    lp.type = 'lowpass'; lp.Q.value = 0.8; lp.frequency.setValueAtTime(1900, t0); lp.frequency.exponentialRampToValueAtTime(300, t0 + 0.45);
+    g.gain.setValueAtTime(0.0001, t0); g.gain.linearRampToValueAtTime(A * 1.3, t0 + 0.03); g.gain.setTargetAtTime(0.0001, t0 + 0.05, 0.16);
+    src.connect(lp); lp.connect(g); g.connect(out); g.connect(kit.reverbIn);
+  }
+}
+
+// A foe dying: its shell gives way in three quick cracks, something wet lets go, and it shrieks, thin and falling.
+function playFoeDeath(kit, t0, s) {
+  const ctx = kit.ctx, out = kit.bus;
+  for (const [dt, a] of [[0, 1], [0.021, 0.7], [0.047, 0.85]]) {
+    const t = t0 + dt, src = noiseSource(kit, 'white', t, 0.05), bp = ctx.createBiquadFilter(), g = ctx.createGain();
+    bp.type = 'bandpass'; bp.Q.value = 2.5; bp.frequency.value = 2600 * (0.85 + Math.random() * 0.3);
+    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(AP.crack * a * s, t + 0.0006); g.gain.setTargetAtTime(0.0001, t + 0.001, 0.004);
+    src.connect(bp); bp.connect(g); g.connect(out);
+  }
+  {
+    const src = noiseSource(kit, 'pink', t0, 0.5), lp = ctx.createBiquadFilter(), am = ctx.createGain(), g = ctx.createGain(), lfo = ctx.createOscillator(), depth = ctx.createGain();
+    lp.type = 'lowpass'; lp.Q.value = 1.2; lp.frequency.setValueAtTime(950, t0); lp.frequency.exponentialRampToValueAtTime(420, t0 + 0.2);
+    lfo.type = 'sine'; lfo.frequency.value = 55; depth.gain.value = 0.45; am.gain.value = 0.55; lfo.connect(depth); depth.connect(am.gain); lfo.start(t0); lfo.stop(t0 + 0.5);
+    g.gain.setValueAtTime(0.0001, t0); g.gain.linearRampToValueAtTime(AP.squelch * s, t0 + 0.008); g.gain.setTargetAtTime(0.0001, t0 + 0.015, 0.08);
+    src.connect(lp); lp.connect(am); am.connect(g); g.connect(out);
+  }
+  {
+    const t = t0 + 0.03, o = ctx.createOscillator(), vib = ctx.createOscillator(), vd = ctx.createGain(), bp = ctx.createBiquadFilter(), g = ctx.createGain();
+    o.type = 'sawtooth'; o.frequency.setValueAtTime(1500, t); o.frequency.exponentialRampToValueAtTime(620, t + 0.42);
+    vib.type = 'sine'; vib.frequency.value = 31; vd.gain.value = 90; vib.connect(vd); vd.connect(o.frequency);
+    bp.type = 'bandpass'; bp.Q.value = 3; bp.frequency.setValueAtTime(1900, t); bp.frequency.exponentialRampToValueAtTime(900, t + 0.42);
+    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(AP.screech * s, t + 0.012); g.gain.setTargetAtTime(0.0001, t + 0.05, 0.13);
+    o.connect(bp); bp.connect(g); g.connect(out); g.connect(kit.reverbIn);
+    o.start(t); vib.start(t); o.stop(t + 0.8); vib.stop(t + 0.8);
+  }
+}
+
+// the aim marker closing: two small ticks, the second higher
+function playLock(kit, t0) {
+  const ctx = kit.ctx;
+  for (const [dt, f] of [[0, 1250], [0.055, 1880]]) {
+    const t = t0 + dt, o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = 'sine'; o.frequency.value = f;
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(AP.lock, t + 0.003); g.gain.setTargetAtTime(0, t + 0.006, 0.018);
+    o.connect(g); g.connect(kit.bus); o.start(t); o.stop(t + 0.15);
+  }
+}
+
+// The stock game's own summon cues (a low drone for the vipers, a three-note chime for the foxes),
+// reproduced here only so that offline renders of a scene sound like the live game.
+function playStockCast(kit, t0, kind) {
+  const ctx = kit.ctx, m = ctx.createGain(); m.gain.value = 0.55; m.connect(kit.limiter);
+  const burst = (dur, f0, f1, level, q) => {
+    const src = noiseSource(kit, 'white', t0, dur), bp = ctx.createBiquadFilter(), g = ctx.createGain();
+    bp.type = 'bandpass'; bp.Q.value = q; bp.frequency.setValueAtTime(f0, t0); bp.frequency.exponentialRampToValueAtTime(Math.max(40, f1), t0 + dur);
+    g.gain.setValueAtTime(level, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    src.connect(bp); bp.connect(g); g.connect(m);
+  };
+  if (kind === 'onryo') {
+    const o = ctx.createOscillator(), g = ctx.createGain(), lp = ctx.createBiquadFilter();
+    o.type = 'sawtooth'; o.frequency.setValueAtTime(78, t0); o.frequency.exponentialRampToValueAtTime(42, t0 + 1.3);
+    lp.type = 'lowpass'; lp.frequency.setValueAtTime(240, t0); lp.frequency.exponentialRampToValueAtTime(90, t0 + 1.2);
+    g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.08, t0 + 0.08); g.gain.exponentialRampToValueAtTime(0.0001, t0 + 1.45);
+    o.connect(lp); lp.connect(g); g.connect(m); o.start(t0); o.stop(t0 + 1.5);
+    burst(1.1, 80, 500, 0.05, 0.15);
+  } else {
+    for (const f of [620, 930, 1240]) {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'sine'; o.frequency.setValueAtTime(f, t0); o.frequency.exponentialRampToValueAtTime(f * 1.08, t0 + 0.7);
+      g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.03, t0 + 0.04); g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.85);
+      o.connect(g); g.connect(m); o.start(t0); o.stop(t0 + 0.9);
+    }
+    burst(0.55, 1400, 4200, 0.03, 0.25);
+  }
+}
+
+// ============================================================================
+// 44 foes — something to hunt.
+//
+// Giant roach-centipedes: a long chain of overlapping shell plates under a broad
+// head shield, a pair of legs to every plate, long feeling antennae, pincers in
+// front and two prongs behind. They live on the moor around the stones, move in
+// bursts — scuttle, freeze, scuttle — bolt when she passes low overhead, and
+// keep to dry ground between the stones.
+//
+// Nothing here is a model file. The body is three instanced shapes (plate, limb
+// segment, glowing spot) placed every frame: the head runs a small wander
+// brain, the plates follow the exact path the head took, as a real centipede's
+// do, and each leg steps in a wave that runs down the body, timed to the
+// distance covered, so the feet do not slide. Amber spots along the flanks are
+// what you see of them from the air at night.
+//
+// They are practice targets: a summon that reaches one kills it (48 summon),
+// and it comes back somewhere else a few seconds later.
+// ============================================================================
+
+const FOE = {
+  list: [], plates: null, limbs: null, spots: null, shown: true, kills: 0,
+  P: {
+    segs: 12, spacing: 0.34, clearance: 0.2,
+    ringIn: 11, ringOut: 140,            // where they live: metres from the home stone
+    scurry: [4.2, 7.5], flee: 9.5,       // m/s
+    respawn: [3.5, 6],                   // seconds
+    stride: 0.62,                        // metres of travel per leg cycle
+  },
+};
+const FOE_TRAIL = 72, FOE_STEP = 0.1;
+let _fo = null;
+
+function foeGround(x, z) { return Math.max(landHeight(x, z), LAND.waterLevel - 0.1); }
+
+function setupFoes() {
+  const tier = UP.tier, n = tier.name === 'low' ? 4 : tier.name === 'medium' ? 6 : 8, S = FOE.P.segs;
+  _fo = { m: new T.Matrix4(), c: new T.Color(), v: new T.Vector3(), w: new T.Vector3(), p: { x: 0, z: 0 }, sx: new Float32Array(S), sy: new Float32Array(S), sz: new Float32Array(S), np: 0, nl: 0, ns: 0 };
+
+  // ---- a shell plate: a low dome with a flat belly, a faint keel, and a back edge that laps over the next plate
+  const pg = new T.SphereGeometry(1, 14, 9), pp = pg.attributes.position, col = new Float32Array(pp.count * 3);
+  for (let i = 0; i < pp.count; i++) {
+    let x = pp.getX(i), y = pp.getY(i), z = pp.getZ(i);
+    const rim = smooth(0.6, 1.0, Math.hypot(x, z));
+    if (y < 0) y *= 0.2; else y = y * (1 - 0.35 * rim) + 0.1 * Math.exp(-x * x * 9);
+    if (z < 0) z *= 1.22;
+    pp.setXYZ(i, x, y, z);
+    // dark shell, amber where it thins toward the rim, pale underneath
+    if (y < -0.02) { col[i * 3] = 0.10; col[i * 3 + 1] = 0.07; col[i * 3 + 2] = 0.045; }
+    else { const r2 = rim * rim; col[i * 3] = lerp(0.020, 0.13, r2); col[i * 3 + 1] = lerp(0.011, 0.052, r2); col[i * 3 + 2] = lerp(0.008, 0.015, r2); }
+  }
+  pg.setAttribute('color', new T.BufferAttribute(col, 3)); pg.computeVertexNormals(); smoothSeams(pg);
+  // wet-looking shell, but dark: a narrow gleam along the keel, not a mirror for the moon
+  const shell = new T.MeshPhysicalMaterial({ color: 0xffffff, vertexColors: true, roughness: 0.5, metalness: 0.0 });
+  shell.clearcoat = 0.3; shell.clearcoatRoughness = 0.42; shell.specularIntensity = 0.35; shell.envMapIntensity = 0.6;
+  const plates = new T.InstancedMesh(pg, shell, n * S);
+  // ---- a limb segment: a tapered rod from the origin to +Y
+  const lg = new T.CylinderGeometry(0.55, 1, 1, 5, 1); lg.translate(0, 0.5, 0);
+  lg.setAttribute('color', new T.BufferAttribute(new Float32Array(lg.attributes.position.count * 3).fill(1), 3));
+  const limbs = new T.InstancedMesh(lg, shell, n * (4 * S + 10));
+  // ---- the lights along its flanks, and its eyes
+  const sg = new T.SphereGeometry(1, 7, 5);
+  const glow = new T.ShaderMaterial({
+    vertexShader: /* glsl */ `
+      varying vec3 vC;
+      void main() {
+        #ifdef USE_INSTANCING_COLOR
+          vC = instanceColor;
+        #else
+          vC = vec3(1.0);
+        #endif
+        gl_Position = projectionMatrix * viewMatrix * modelMatrix * instanceMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: /* glsl */ `varying vec3 vC; void main() { gl_FragColor = vec4(vC, 1.0); }`,
+  });
+  glow.toneMapped = false;
+  const spots = new T.InstancedMesh(sg, glow, n * 2 * S);
+  const c = _fo.c, rnd = mulberry32(8128);
+  for (let i = 0; i < n * S; i++) { const t = 0.8 + rnd() * 0.45; c.setRGB(t, t * (0.92 + rnd() * 0.12), t); plates.setColorAt(i, c); }
+  for (let i = 0; i < limbs.count; i++) { c.setRGB(0.075, 0.036, 0.016); limbs.setColorAt(i, c); }    // legs: thin, reddish
+  for (let i = 0; i < spots.count; i++) { c.setRGB(1, 0.42, 0.06); spots.setColorAt(i, c); }
+  for (const m of [plates, limbs, spots]) { m.frustumCulled = false; m.receiveShadow = false; G.scene.add(m); }
+  plates.castShadow = tier.name !== 'low'; plates.receiveShadow = true; limbs.castShadow = false; spots.castShadow = false;
+  plates.name = 'violet-foe-plates'; limbs.name = 'violet-foe-limbs'; spots.name = 'violet-foe-spots';
+  FOE.plates = plates; FOE.limbs = limbs; FOE.spots = spots;
+
+  for (let k = 0; k < n; k++) {
+    const f = { id: k, alive: true, x: 0, y: 0, z: 0, yaw: 0, speed: 0, want: 0, turn: 0, mode: 'idle', t: 0, gait: 0, fade: 1, flash: 0, scale: 1, killer: '',
+      tx: new Float32Array(FOE_TRAIL), tz: new Float32Array(FOE_TRAIL), trailAt: 0, trailN: 0, seg: new Float32Array(S * 3), ax: 0, ay: 0, az: 0 };
+    foeSpawn(f, true);
+    FOE.list.push(f);
+  }
+  updateFoes(0);
+}
+
+function foeSpawn(f, first) {
+  const P = FOE.P, b = G.flight.position;
+  for (let tries = 0; tries < 60; tries++) {
+    const a = Math.random() * TAU, r = lerp(P.ringIn + 9, P.ringOut - 15, Math.sqrt(Math.random()));
+    const x = Math.cos(a) * r, z = Math.sin(a) * r;
+    if (landHeight(x, z) < LAND.waterLevel + 0.3) continue;
+    if (LAND.stones.some((s) => Math.hypot(x - s.x, z - s.z) < s.radius + 2.5)) continue;
+    if (!first && Math.hypot(x - b.x, z - b.z) < 20) continue;
+    f.x = x; f.z = z; break;
+  }
+  f.yaw = Math.random() * TAU; f.speed = 0; f.mode = 'idle'; f.t = 0.3 + Math.random() * 1.2; f.alive = true;
+  f.gait = Math.random(); f.fade = 1; f.flash = 0; f.scale = 0.85 + Math.random() * 0.4; f.killer = '';
+  // lay the body out straight behind the head
+  f.trailAt = 0; f.trailN = FOE_TRAIL;
+  for (let k = 0; k < FOE_TRAIL; k++) { const i = (FOE_TRAIL - k) % FOE_TRAIL; f.tx[i] = f.x - Math.sin(f.yaw) * k * FOE_STEP; f.tz[i] = f.z - Math.cos(f.yaw) * k * FOE_STEP; }
+}
+
+// the point on the head's own path, D metres back
+function foeTrail(f, D, out) {
+  let x0 = f.x, z0 = f.z, acc = 0;
+  for (let k = 0; k < f.trailN; k++) {
+    const i = (f.trailAt - k + FOE_TRAIL) % FOE_TRAIL, x1 = f.tx[i], z1 = f.tz[i], d = Math.hypot(x1 - x0, z1 - z0);
+    if (acc + d >= D) { const u = d > 1e-6 ? (D - acc) / d : 0; out.x = x0 + (x1 - x0) * u; out.z = z0 + (z1 - z0) * u; return; }
+    acc += d; x0 = x1; z0 = z1;
+  }
+  out.x = x0; out.z = z0;
+}
+
+function foeThink(f, dt) {
+  const P = FOE.P, bird = G.flight.position;
+  f.t -= dt; f.flash = damp(f.flash, 0, 5, dt);
+  if (f.mode === 'struck') { f.speed = damp(f.speed, 0, 9, dt); if (f.t <= 0) { f.mode = 'dying'; f.t = 0.9; } return; }
+  if (f.mode === 'dying') {
+    f.fade = clamp01(f.t / 0.9);
+    if (f.t <= 0) { f.alive = false; f.mode = 'gone'; f.t = lerp(P.respawn[0], P.respawn[1], Math.random()); }
+    return;
+  }
+  if (f.mode === 'gone') { if (f.t <= 0) foeSpawn(f, false); return; }
+  // startled when she passes low overhead
+  if (f.mode !== 'flee' && G.flight.mode === 'flying' && Math.hypot(bird.x - f.x, bird.z - f.z) < 8 && bird.y - f.y < 7) {
+    f.mode = 'flee'; f.t = 1.2 + Math.random() * 0.8; f.turn = 0;
+    f.yaw = Math.atan2(f.x - bird.x, f.z - bird.z) + (Math.random() - 0.5) * 0.9;
+  }
+  if (f.t <= 0) {
+    if (f.mode === 'idle') {
+      f.mode = 'scurry'; f.t = 0.5 + Math.random() * 1.5; f.want = lerp(P.scurry[0], P.scurry[1], Math.random());
+      f.yaw += (Math.random() - 0.5) * 2.2; f.turn = (Math.random() - 0.5) * 1.6;
+    } else { f.mode = 'idle'; f.t = 0.25 + Math.random() * 1.3; }
+  }
+  const want = f.mode === 'scurry' ? f.want : f.mode === 'flee' ? P.flee : 0;
+  f.speed = damp(f.speed, want, want > f.speed ? 9 : 6, dt);
+  if (f.speed < 0.05) return;
+  // steer: wander, and turn away from water, stones and the edge of their range
+  let turn = f.turn + (vnoise2(UP.clock * 0.9 + f.id * 7.3, f.id * 3.1, 61) - 0.5) * 2.4;
+  const ax = f.x + Math.sin(f.yaw) * 1.8, az = f.z + Math.cos(f.yaw) * 1.8, ar = Math.hypot(ax, az);
+  let blocked = ar > P.ringOut || ar < P.ringIn || landHeight(ax, az) < LAND.waterLevel + 0.15;
+  if (!blocked) for (const s of LAND.stones) if (Math.hypot(ax - s.x, az - s.z) < s.radius + 1.0) { blocked = true; break; }
+  if (blocked) {
+    const safe = Math.atan2(-f.x, -f.z) + (ar < P.ringIn ? Math.PI : 0);     // toward the middle of their range
+    turn = Math.sign(wrapPi(safe - f.yaw) || 1) * 5.5;
+    f.speed = Math.min(f.speed, want * 0.4 + 0.6);
+  }
+  f.yaw = wrapPi(f.yaw + turn * dt);
+  f.x += Math.sin(f.yaw) * f.speed * dt; f.z += Math.cos(f.yaw) * f.speed * dt;
+  f.gait += (f.speed * dt) / (P.stride * f.scale);
+  const i = f.trailAt;
+  if (Math.hypot(f.x - f.tx[i], f.z - f.tz[i]) >= FOE_STEP) { const j = (i + 1) % FOE_TRAIL; f.tx[j] = f.x; f.tz[j] = f.z; f.trailAt = j; f.trailN = Math.min(FOE_TRAIL, f.trailN + 1); }
+}
+
+// A limb segment from (ax,ay,az) to (bx,by,bz), r thick at its root.
+function foeLimb(ax, ay, az, bx, by, bz, r) {
+  const yx = bx - ax, yy = by - ay, yz = bz - az, len = Math.hypot(yx, yy, yz) || 1e-6;
+  // one perpendicular from the cross with world up (or world X when the limb is near vertical), the other from their cross
+  let nx, ny, nz;
+  if (Math.abs(yy) > 0.95 * len) { nx = 0; ny = yz; nz = -yy; } else { nx = yz; ny = 0; nz = -yx; }
+  const nl = r / (Math.hypot(nx, ny, nz) || 1e-6); nx *= nl; ny *= nl; nz *= nl;
+  let mx = ny * yz - nz * yy, my = nz * yx - nx * yz, mz = nx * yy - ny * yx;       // n × limb: keeps the faces outward
+  const ml = r / (Math.hypot(mx, my, mz) || 1e-6); mx *= ml; my *= ml; mz *= ml;
+  _fo.m.set(nx, yx, mx, ax, ny, yy, my, ay, nz, yz, mz, az, 0, 0, 0, 1);
+  FOE.limbs.setMatrixAt(_fo.nl++, _fo.m);
+}
+function foeSpot(x, y, z, r, cr, cg, cb) {
+  _fo.m.set(r, 0, 0, x, 0, r, 0, y, 0, 0, r, z, 0, 0, 0, 1);
+  FOE.spots.setMatrixAt(_fo.ns, _fo.m); _fo.c.setRGB(cr, cg, cb); FOE.spots.setColorAt(_fo.ns++, _fo.c);
+}
+
+function foePose(f, t) {
+  const P = FOE.P, S = P.segs, o = _fo, m = o.m, sx = o.sx, sy = o.sy, sz = o.sz;
+  if (!f.alive) {       // gone: fold its shapes away to nothing
+    m.set(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+    for (let i = 0; i < S; i++) FOE.plates.setMatrixAt(o.np++, m);
+    for (let i = 0; i < 4 * S + 10; i++) FOE.limbs.setMatrixAt(o.nl++, m);
+    for (let i = 0; i < 2 * S; i++) FOE.spots.setMatrixAt(o.ns++, m);
+    return;
+  }
+  const dying = f.mode === 'dying', struck = f.mode === 'struck';
+  const curl = struck ? 0.45 : dying ? 1 - 0.55 * f.fade : 0;            // legs fold in as it dies
+  const sc = f.scale * (dying ? 0.3 + 0.7 * f.fade : 1), moving = clamp01(f.speed / 3);
+  for (let i = 0; i < S; i++) {
+    foeTrail(f, i * P.spacing * f.scale, o.p);
+    let x = o.p.x, z = o.p.z;
+    if (struck || dying) { const w = Math.sin(t * 36 + i * 1.3) * 0.13 * f.scale * (struck ? 1 : f.fade); x += Math.cos(f.yaw) * w; z -= Math.sin(f.yaw) * w; }
+    sx[i] = x; sz[i] = z;
+    sy[i] = foeGround(x, z) + (P.clearance + 0.025 * Math.sin(f.gait * Math.PI - i * 0.8) * moving) * sc - (dying ? (1 - f.fade) * 0.22 : 0);
+    f.seg[i * 3] = x; f.seg[i * 3 + 1] = sy[i]; f.seg[i * 3 + 2] = z;
+  }
+  f.y = sy[0]; f.ax = sx[2]; f.ay = sy[2] + 0.12 * sc; f.az = sz[2];
+  const lightBase = (struck ? 2 + 9 * f.flash : f.mode === 'flee' ? 3.2 : f.mode === 'scurry' ? 2.1 : 1.6) * (dying ? f.fade : 1) + 4 * f.flash;
+  for (let i = 0; i < S; i++) {
+    const a = Math.max(i - 1, 0), b = Math.min(i + 1, S - 1);
+    let fx = sx[a] - sx[b], fy = sy[a] - sy[b], fz = sz[a] - sz[b];
+    const fl = Math.hypot(fx, fy, fz) || 1e-6; fx /= fl; fy /= fl; fz /= fl;
+    let rx = fz, rz = -fx; const rl = Math.hypot(rx, rz) || 1e-6; rx /= rl; rz /= rl;      // her left of travel, level
+    const ux = fy * rz - 0, uy = fz * rx - fx * rz, uz = -fy * rx;                          // up = forward × right … (right has no y)
+    const w = i === 0 ? 1.3 : i >= S - 3 ? [0.86, 0.7, 0.52][i - (S - 3)] : 1 + 0.07 * Math.sin(i * 1.9 + f.id);
+    const hw = 0.27 * w * sc, hh = (i === 0 ? 0.13 : 0.11) * sc, hl = (i === 0 ? 0.31 : 0.25) * sc;
+    const px = sx[i], py = sy[i], pz = sz[i];
+    m.set(rx * hw, ux * hh, fx * hl, px, 0, uy * hh, fy * hl, py, rz * hw, uz * hh, fz * hl, pz, 0, 0, 0, 1);
+    FOE.plates.setMatrixAt(o.np++, m);
+    const lw = w * sc;
+    if (i === 0) {
+      for (let s = -1; s <= 1; s += 2) {
+        // antennae: five joints each, feeling ahead and to the side
+        let ax = px + fx * 0.22 * sc + rx * s * 0.09 * sc, ay = py + 0.05 * sc, az = pz + fz * 0.22 * sc + rz * s * 0.09 * sc;
+        for (let k = 0; k < 5; k++) {
+          const ang = 0.3 + 0.17 * k + 0.24 * Math.sin(t * 2.7 + k * 0.9 + s * 1.3 + f.id) + (f.mode === 'flee' ? 0.5 : 0), up = 0.42 - 0.17 * k;
+          let dx = fx * Math.cos(ang) + rx * s * Math.sin(ang), dy = up, dz = fz * Math.cos(ang) + rz * s * Math.sin(ang);
+          const dl = 0.36 * sc / Math.hypot(dx, dy, dz);
+          const bx = ax + dx * dl, by = Math.max(ay + dy * dl, py - 0.12 * sc), bz = az + dz * dl;
+          foeLimb(ax, ay, az, bx, by, bz, (0.02 - 0.003 * k) * sc); ax = bx; ay = by; az = bz;
+        }
+        // pincers, working
+        const open = 0.5 + 0.5 * Math.sin(t * 6 + f.id), jx = px + fx * 0.2 * sc + rx * s * 0.1 * sc, jy = py - 0.04 * sc, jz = pz + fz * 0.2 * sc + rz * s * 0.1 * sc;
+        foeLimb(jx, jy, jz, jx + fx * 0.17 * sc - rx * s * (0.02 + 0.06 * (1 - open)) * sc, jy - 0.01 * sc, jz + fz * 0.17 * sc - rz * s * (0.02 + 0.06 * (1 - open)) * sc, 0.036 * sc);
+        // eyes
+        foeSpot(px + fx * 0.19 * sc + rx * s * 0.075 * sc, py + 0.07 * sc, pz + fz * 0.19 * sc + rz * s * 0.075 * sc, 0.04 * sc, 1.0 * lightBase, 0.16 * lightBase, 0.05 * lightBase);
+      }
+      continue;
+    }
+    const ground = py - P.clearance * sc;
+    for (let s = -1; s <= 1; s += 2) {
+      // a leg: hip on the plate's edge, knee up and out, foot on the ground; the step runs down the body as a wave
+      const ph = f.gait * TAU + i * 1.05 + (s > 0 ? Math.PI : 0);
+      const swing = Math.sin(ph) * 0.17 * sc * (0.25 + 0.75 * moving) + 0.012 * Math.sin(t * 5 + i + s), lift = Math.max(0, Math.cos(ph)) * 0.09 * sc * moving;
+      const reach = (0.66 * lw + 0.06 * sc) * (1 - 0.62 * curl);
+      const hx = px + rx * s * 0.2 * lw, hy = py - 0.03 * sc, hz = pz + rz * s * 0.2 * lw;
+      const tx = px + rx * s * reach + fx * swing, ty = ground + lift + curl * 0.24 * sc, tz = pz + rz * s * reach + fz * swing;
+      const kx = (hx + tx) / 2 + rx * s * 0.06 * sc, ky = (hy + ty) / 2 + 0.24 * sc * (1 - 0.5 * curl), kz = (hz + tz) / 2 + rz * s * 0.06 * sc;
+      foeLimb(hx, hy, hz, kx, ky, kz, 0.036 * sc); foeLimb(kx, ky, kz, tx, ty, tz, 0.027 * sc);
+      // a light on each flank; a pulse runs down the body
+      const I = lightBase * (0.72 + 0.28 * Math.sin(t * 3.2 - i * 0.7 + f.id));
+      foeSpot(px + rx * s * 0.17 * lw + ux * 0.075 * sc, py + uy * 0.075 * sc, pz + rz * s * 0.17 * lw + uz * 0.075 * sc, 0.026 * sc, 1.0 * I, 0.42 * I, 0.06 * I);
+      if (i === S - 1) {        // the two tail prongs
+        const cx = px - fx * 0.18 * sc + rx * s * 0.07 * sc, cz = pz - fz * 0.18 * sc + rz * s * 0.07 * sc;
+        foeLimb(cx, py, cz, cx - fx * 0.55 * sc + rx * s * 0.2 * sc, py + 0.06 * sc, cz - fz * 0.55 * sc + rz * s * 0.2 * sc, 0.028 * sc);
+      }
+    }
+  }
+}
+
+function updateFoes(dt) {
+  if (!FOE.plates) return;
+  // they keep to the home moor: when she is far away there is nothing to run or draw
+  const cam = G.camera.position, near = Math.hypot(cam.x, cam.z) < FOE.P.ringOut + 220;
+  if (near !== FOE.shown) { FOE.shown = near; FOE.plates.visible = FOE.limbs.visible = FOE.spots.visible = near; }
+  if (!near) return;
+  _fo.np = 0; _fo.nl = 0; _fo.ns = 0;
+  const t = UP.clock;
+  for (const f of FOE.list) { if (dt > 0) foeThink(f, dt); foePose(f, t); }
+  FOE.plates.instanceMatrix.needsUpdate = true; FOE.limbs.instanceMatrix.needsUpdate = true; FOE.spots.instanceMatrix.needsUpdate = true;
+  if (FOE.spots.instanceColor) FOE.spots.instanceColor.needsUpdate = true;
+}
+
+// ---- what the aim and the summons ask of them
+function foeTargetable(f) { return f.alive && f.mode !== 'struck' && f.mode !== 'dying' && f.mode !== 'gone'; }
+// the nearest live one with any plate within r of a point
+function foeNear(x, y, z, r) {
+  let best = null, bd = r;
+  for (const f of FOE.list) {
+    if (!foeTargetable(f)) continue;
+    for (let i = 0; i < FOE.P.segs; i++) {
+      const d = Math.hypot(f.seg[i * 3] - x, f.seg[i * 3 + 1] - y, f.seg[i * 3 + 2] - z);
+      if (d < bd) { bd = d; best = f; }
+    }
+  }
+  return best;
+}
+// kind: 'viper' | 'fox' — what struck it
+function foeHit(f, kind) {
+  if (!foeTargetable(f)) return false;
+  f.mode = 'struck'; f.t = 0.42; f.flash = 1; f.killer = kind; FOE.kills++;
+  const sp = G.spirits, smoke = sp && sp.smoke, color = kind === 'fox' ? sp.foxSmoke : sp.viperSmoke;
+  if (smoke) for (let i = 0; i < FOE.P.segs; i += 2) {
+    _fo.v.set(f.seg[i * 3], f.seg[i * 3 + 1] + 0.1, f.seg[i * 3 + 2]); _fo.w.set((Math.random() - 0.5) * 0.8, 0.5 + Math.random() * 0.7, (Math.random() - 0.5) * 0.8);
+    smoke.spawn({ position: _fo.v, velocity: _fo.w, life: 1.0, size: 0.55, color, grow: 0.5 });
+  }
+  audioFoeDeath(clamp01(1.3 - Math.hypot(G.camera.position.x - f.x, G.camera.position.z - f.z) / 80));
+  return true;
+}
+
+// ============================================================================
+// 46 aim — lock on.
+//
+// Hold F (or the Aim button on a touch screen) and the nearest foe ahead of her
+// is taken as the target: the camera swings in behind and above her on the line
+// to it and tightens its lens, so she sits low in the frame with the target above,
+// and a marker closes on the target until it locks. A summon cast while a
+// target is held goes for that target (48 summon). Let go and the camera
+// returns to the chase.
+//
+// Without holding anything, a faint marker still shows which foe would be
+// taken, and a summon cast with one almost dead ahead goes for it anyway — so
+// you can also aim by pointing her at it.
+// ============================================================================
+
+const AIM = {
+  held: false, touch: false, blend: 0, lock: 0, locked: false, target: null, soft: null, side: 1, el: null, label: null, shown: '',
+  P: {
+    range: 80, cone: 0.95, keepCone: 1.35,    // metres; radians off her heading to pick one up, and to keep it
+    lockTime: 0.3,
+    dist: 2.6, rise: 0.3, side: 0.45, toTarget: 0.6, fov: -13,  // camera distance (× her size), its angle above her line to the target (rad), sideways offset, how far the lens turns from her toward the target
+    pointCone: 0.24, pointRange: 45,          // "aim by pointing"
+  },
+};
+let _aimA, _aimB, _aimP;
+
+function setupAim() {
+  _aimA = new T.Vector3(); _aimB = new T.Vector3(); _aimP = new T.Vector3();
+  const st = document.createElement('style');
+  st.textContent = `
+    #vf-lock{position:fixed;left:0;top:0;width:0;height:0;z-index:3;pointer-events:none;opacity:0;transition:opacity .12s}
+    #vf-lock i{position:absolute;left:0;top:0;width:var(--s,64px);height:var(--s,64px);margin:calc(var(--s,64px) / -2) 0 0 calc(var(--s,64px) / -2);border:1.5px solid rgba(239,230,244,.85);transform:rotate(45deg);box-sizing:border-box}
+    #vf-lock b{position:absolute;left:18px;top:-40px;font-size:11px;font-weight:400;letter-spacing:.14em;text-transform:uppercase;color:rgba(239,230,244,.8);white-space:nowrap}
+    #vf-lock.locked i{border-color:#ff3a4e;box-shadow:0 0 12px rgba(255,58,78,.6)}
+    #vf-lock.locked b{color:#ff8a96}
+    #t-aim{grid-column:1 / span 2;height:54px}
+    #t-aim.on{border-color:#ff3a4e;color:#ff8a96}`;
+  document.head.appendChild(st);
+  const el = document.createElement('div'); el.id = 'vf-lock'; el.innerHTML = '<i></i><b></b>';
+  document.body.appendChild(el); AIM.el = el; AIM.label = el.querySelector('b');
+
+  // a touch button, above the stock four
+  const pad = document.querySelector('.touch-buttons');
+  if (pad) {
+    const b = document.createElement('button'); b.id = 't-aim'; b.type = 'button'; b.textContent = 'Aim';
+    pad.insertBefore(b, pad.firstChild);
+    const set = (on) => (e) => { e.preventDefault(); AIM.touch = on; b.classList.toggle('on', on); if (on && b.setPointerCapture && e.pointerId !== undefined) { try { b.setPointerCapture(e.pointerId); } catch (err) { /* not capturable: fine */ } } };
+    b.addEventListener('pointerdown', set(true));
+    for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(ev, set(false));
+    b.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+
+  // the aim view rides on the chase camera's own placement
+  const chase = G.chase, place0 = chase.place;
+  chase.place = function (flight, spiritsOut) { place0.call(this, flight, spiritsOut); aimPlace(this, flight); };
+}
+
+function updateAim(dt) {
+  if (!AIM.el) return;
+  const g = G, f = g.flight, P = AIM.P, bp = f.position;
+  const away = g.chase.phase !== 'idle';                       // the camera is off following a summon
+  const want = !!g.started && !away && (g.input.keys.has('KeyF') || AIM.touch) && (f.mode === 'flying' || f.mode === 'perched');
+  let best = null, bestScore = 1e9, cur = null;
+  for (const e of FOE.list) {
+    if (!foeTargetable(e)) continue;
+    const dx = e.ax - bp.x, dy = e.ay - bp.y, dz = e.az - bp.z, d = Math.hypot(dx, dy, dz), off = Math.abs(wrapPi(Math.atan2(dx, dz) - f.yaw));
+    if (e === AIM.target && AIM.held && d < P.range * 1.25 && off < P.keepCone) cur = e;
+    if (d > P.range || off > P.cone) continue;
+    const score = off + (d / P.range) * 0.6;
+    if (score < bestScore) { bestScore = score; best = e; }
+  }
+  AIM.soft = best;
+  if (want) {
+    const tgt = cur || best;
+    if (tgt !== AIM.target) { AIM.target = tgt; AIM.lock = 0; AIM.locked = false; }
+    if (tgt) {
+      AIM.lock = Math.min(1, AIM.lock + dt / P.lockTime);
+      if (AIM.lock >= 1 && !AIM.locked) { AIM.locked = true; audioLock(); }
+      _aimP.set(tgt.ax, tgt.ay, tgt.az);
+      AIM.side = damp(AIM.side, Math.sign(wrapPi(Math.atan2(tgt.ax - bp.x, tgt.az - bp.z) - f.yaw)) || 1, 4, dt);
+    }
+  } else { AIM.target = null; AIM.lock = 0; AIM.locked = false; }
+  AIM.held = want;
+  AIM.blend = damp(AIM.blend, want && AIM.target ? 1 : 0, want ? 7 : 5, dt);
+
+  // the marker
+  const show = away ? null : want ? AIM.target : AIM.soft;
+  let state = '';
+  if (show && g.started) {
+    _aimA.set(show.ax, show.ay, show.az).project(g.camera);
+    if (_aimA.z < 1 && Math.abs(_aimA.x) < 1.05 && Math.abs(_aimA.y) < 1.05) {
+      const x = (_aimA.x * 0.5 + 0.5) * window.innerWidth, y = (-_aimA.y * 0.5 + 0.5) * window.innerHeight;
+      const size = want ? Math.round(lerp(96, 46, smooth(0, 1, AIM.lock))) : 24;
+      AIM.el.style.transform = `translate(${x.toFixed(1)}px,${y.toFixed(1)}px)`;
+      state = (want ? (AIM.locked ? 'L' : 'A') : 'S') + size;
+      if (state !== AIM.shown) {
+        AIM.el.style.setProperty('--s', size + 'px'); AIM.el.style.opacity = want ? '1' : '0.4'; AIM.el.classList.toggle('locked', AIM.locked);
+      }
+      const d = Math.round(Math.hypot(show.ax - bp.x, show.ay - bp.y, show.az - bp.z)), text = want ? (AIM.locked ? 'Locked ' : 'Locking ') + d + ' m' : '';
+      if (AIM.label.textContent !== text) AIM.label.textContent = text;
+    }
+  }
+  if (!state && AIM.shown) AIM.el.style.opacity = '0';
+  AIM.shown = state;
+}
+
+// The aim view. The camera sits behind her on the line from the target through her, raised by a fixed
+// angle above her line of sight to it, and points between the two, nearer the target — so on screen
+// she is always low in the frame with the target above her, however far, near or far below it is.
+function aimPlace(chase, flight) {
+  const k = AIM.blend;
+  if (k < 0.002) return;
+  const P = AIM.P, S = BIRD.scale, n = flight.position;
+  let tx = _aimP.x - n.x, tz = _aimP.z - n.z; const D = Math.hypot(tx, tz);
+  if (D > 0.5) { tx /= D; tz /= D; } else { tx = Math.sin(flight.yaw); tz = Math.cos(flight.yaw); }
+  const phi = clamp(Math.atan2(n.y - _aimP.y, Math.max(D, 0.5)) + P.rise, 0.28, 1.3), R = P.dist * S, side = -AIM.side * P.side * S;
+  _aimA.set(n.x - tx * R * Math.cos(phi) + tz * side, n.y + R * Math.sin(phi), n.z - tz * R * Math.cos(phi) - tx * side);
+  // the lens: between the direction to her and the direction to the target
+  let bx = n.x - _aimA.x, by = n.y - _aimA.y, bz = n.z - _aimA.z; const bl = Math.hypot(bx, by, bz) || 1;
+  let ux = _aimP.x - _aimA.x, uy = _aimP.y - _aimA.y, uz = _aimP.z - _aimA.z; const ul = Math.hypot(ux, uy, uz) || 1;
+  const w = P.toTarget;
+  _aimB.set(bx / bl * (1 - w) + ux / ul * w, by / bl * (1 - w) + uy / ul * w, bz / bl * (1 - w) + uz / ul * w).normalize().multiplyScalar(12).add(_aimA);
+  // the stock camera trails its target by (her velocity / its rate): put both points that far ahead so it lands where intended
+  if (flight.mode === 'flying') {
+    const q = 1 / STOCK_FOLLOW_RATE, v = Math.min(flight.speed, 30), vx = Math.sin(flight.yaw) * Math.cos(flight.pitch) * v * q, vy = (Math.sin(flight.pitch) * v + FLY.vs) * q, vz = Math.cos(flight.yaw) * Math.cos(flight.pitch) * v * q;
+    _aimA.x += vx; _aimA.y += vy; _aimA.z += vz; _aimB.x += vx; _aimB.y += vy; _aimB.z += vz;
+  }
+  chase.desired.lerp(_aimA, k); chase.lookTarget.lerp(_aimB, k);
+}
+
+// what a summon cast this instant should go for
+function aimPick() {
+  if (AIM.held && AIM.target && foeTargetable(AIM.target)) return AIM.target;
+  const s = AIM.soft, f = G.flight;
+  if (!s || !foeTargetable(s)) return null;
+  const dx = s.ax - f.position.x, dz = s.az - f.position.z;
+  return Math.abs(wrapPi(Math.atan2(dx, dz) - f.yaw)) < AIM.P.pointCone && Math.hypot(dx, s.ay - f.position.y, dz) < AIM.P.pointRange ? s : null;
+}
+
+// ============================================================================
+// 48 summon — the leap and the strike.
+//
+// Stock, a summon appeared in front of her and played a slow set piece in open
+// air (the vipers swam for two seconds, coiled, struck at nothing; the foxes
+// stalked for four), while the camera watched from a fixed spot and was back on
+// her before the strike came. Now a summon attacks at once:
+//   • it leaps — fast out of the gate, easing in — to its target: the foe she
+//     has locked (46 aim), or one almost dead ahead, or failing that a point
+//     ahead of her. A target that moves is followed all the way in.
+//   • it stops its own reach short and strikes (the model's Strike / Lunge
+//     clip, sped up a little). At the instant the clip connects, anything of
+//     a foe's within reach of its head is hit: that is the collision.
+//   • the camera goes with it — behind and above the summon, looking past it
+//     at where it is going — for the second or so the attack takes, holds a
+//     beat on the hit, and comes back to her. She flies level meanwhile (the
+//     stock level-assist).
+// A free cast that passes close to a foe on the way takes it.
+// ============================================================================
+
+const SUM = {
+  pending: null, cast: null, casts: 0, hits: 0,
+  P: {
+    speed: 27, leap: [0.42, 0.85],           // m/s over the leap; its shortest and longest, seconds
+    reach: 19,                                // metres ahead when there is nothing to go for
+    standOff: { viper: 0.6, fox: 0.8 },       // how far short of the target it stops: the reach of its head in the clip
+    hitAt: { viper: 0.1, fox: 0.58 },         // clip time at which the head is furthest forward (measured from the models)
+    clipFrom: { viper: 0, fox: 0.15 },        // where in the clip to start (the fox's crouch is shortened)
+    clipRate: { viper: 1.0, fox: 1.5 },
+    hitRadius: 1.7,
+    linger: 0.45, maxHold: 2.4,
+    cam: { back: 3.3, up: 1.25, side: 1.0, toTarget: 0.45 },
+  },
+  cam: { has: false, v: null, prev: null },
+};
+let _suA, _suB, _suC, _suD;
+
+function setupSummon() {
+  const sp = G.spirits, chase = G.chase, any = sp && (sp.vipers[0] || sp.foxes[0]);
+  if (!any) return;
+  _suA = new T.Vector3(); _suB = new T.Vector3(); _suC = new T.Vector3(); _suD = new T.Vector3();
+  SUM.cam.v = new T.Vector3(); SUM.cam.prev = new T.Vector3();
+
+  const proto = Object.getPrototypeOf(any), launch0 = proto.launch, update0 = proto.update, quiet0 = proto.quiet;
+  proto.launch = function (pos, heading) { launch0.call(this, pos, heading); this.vf = null; if (SUM.pending) summonBegin(this, SUM.pending, heading); };
+  proto.update = function (dt) { if (this.vf) summonStep(this, dt); else update0.call(this, dt); };
+  proto.quiet = function () { this.vf = null; quiet0.call(this); };
+
+  const cast0 = sp.cast.bind(sp);
+  sp.cast = function (kind, pos, fwd) {
+    const c = { kind, foe: aimPick(), from: pos.clone(), fwd: fwd.clone(), n: 0, at: UP.clock, hit: -1, hitFoe: false, spirits: [] };
+    SUM.pending = c;
+    let focus = null;
+    try { focus = cast0(kind, pos, fwd); } finally { SUM.pending = null; }
+    if (focus) {
+      SUM.cast = c; SUM.casts++; flyEvent('cast', 1, { of: kind });
+      // each viper hisses as it goes, a breath apart
+      if (kind === 'onryo') c.spirits.forEach((s, i) => audioHiss(Math.max(0, -s.vf.t), s.vf.dur + 0.12, c.spirits.length > 1 ? 0.72 : 1, (i - (c.spirits.length - 1) / 2) * 0.5));
+    }
+    return focus;
+  };
+
+  // the camera goes with the summon instead of watching from where it was cast
+  chase.watchSummon = function () {
+    if (!SUM.cast) return;
+    this.phase = 'in'; this.holdLeft = SUM.P.maxHold; SUM.cam.has = false;
+    this.summonPos.copy(this.camPos); this.summonLook.copy(this.look);        // start from where the camera is: no jump
+  };
+  chase.advanceSummon = function (dt) {
+    if (this.phase === 'idle') return;
+    const c = SUM.cast, live = !!c && summonFollow(this, c, dt);
+    if (this.phase === 'in') { this.blend += (1 - this.blend) * (1 - Math.exp(-dt * 9)); if (this.blend > 0.97) { this.blend = 1; this.phase = 'hold'; } }
+    if (this.phase !== 'out') {
+      this.holdLeft -= dt;
+      if (!live || this.holdLeft <= 0 || (c.hit >= 0 && UP.clock - c.hit > SUM.P.linger)) this.phase = 'out';
+    } else {
+      this.blend += (0 - this.blend) * (1 - Math.exp(-dt * 4.2));
+      if (this.blend < 0.03) { this.blend = 0; this.phase = 'idle'; }
+    }
+  };
+}
+
+function summonDest(a) {
+  const c = a.c;
+  if (c.foe && foeTargetable(c.foe)) a.dest.set(c.foe.ax, c.foe.ay, c.foe.az);
+  else if (!a.set) {
+    a.dest.copy(c.from).addScaledVector(c.fwd, SUM.P.reach);
+    a.dest.y = Math.max(c.from.y - 0.2, foeGround(a.dest.x, a.dest.z) + 0.5);
+  } else return;
+  a.set = true;
+  a.dest.x += c.fwd.z * a.side * 0.45; a.dest.z -= c.fwd.x * a.side * 0.45;          // they come in fanned, not stacked
+}
+
+function summonBegin(sp, c, heading) {
+  const viper = sp.kind === 'viper', list = viper ? G.spirits.vipers : G.spirits.foxes, mid = (list.length - 1) / 2, idx = c.n++;
+  const a = {
+    c, side: idx - mid, phase: 'leap', t: -Math.abs(idx - mid) * 0.07, from: sp.group.position.clone(), dest: new T.Vector3(), end: new T.Vector3(),
+    set: false, dur: 0.6, len: 1, hit: false, flash: 0, yaw: heading, pitch: 0, base: viper ? 1.4 : 2.6,
+  };
+  summonDest(a);
+  a.dur = clamp(a.from.distanceTo(a.dest) / SUM.P.speed, SUM.P.leap[0], SUM.P.leap[1]);
+  sp.vf = a; sp.phase = 'vf'; sp.phaseLeft = 1e9; c.spirits.push(sp);
+  const clip = viper ? 'Swim' : 'Run';
+  sp.play(clip, true); if (sp.actions[clip]) sp.actions[clip].timeScale = viper ? 2.4 : 1.8;
+}
+
+function summonStep(sp, dt) {
+  if (!sp.alive) return;
+  sp.mixer.update(dt);
+  if (sp.held) return;
+  const a = sp.vf, P = SUM.P, kind = sp.kind, g = sp.group;
+  a.flash = damp(a.flash, 0, 6, dt);
+  if (sp.fading > 0) {                       // the stock fade-out
+    sp.fading -= dt;
+    const k = Math.max(0, sp.fading / 1.15);
+    sp.setOpacity(k); sp.glow = a.base * k;
+    if (sp.fading <= 0) sp.quiet();
+    return;
+  }
+  sp.glow = a.base * (1 + 1.8 * a.flash);
+  a.t += dt;
+  if (a.t < 0) return;
+  if (a.phase === 'leap') {
+    if (!a.c.foe) { const near = foeNear(g.position.x, g.position.y, g.position.z, 2.6); if (near) a.c.foe = near; }      // a free cast takes what it runs into
+    summonDest(a);
+    const u = clamp01(a.t / a.dur), e = 1 - (1 - u) * (1 - u);
+    _suA.copy(a.dest).sub(a.from); const L = _suA.length() || 1; _suA.multiplyScalar(1 / L);
+    a.end.copy(a.dest).addScaledVector(_suA, -Math.min(P.standOff[kind], L * 0.5));
+    const px = g.position.x, py = g.position.y, pz = g.position.z;
+    g.position.lerpVectors(a.from, a.end, e);
+    g.position.y += Math.sin(Math.PI * u) * (kind === 'viper' ? 0.5 : 0.35) * Math.min(1, L / 8);
+    const floor = foeGround(g.position.x, g.position.z) + (kind === 'viper' ? 0.3 : 0.05);
+    if (g.position.y < floor) g.position.y = floor;
+    const vx = g.position.x - px, vy = g.position.y - py, vz = g.position.z - pz, vh = Math.hypot(vx, vz);
+    if (vh > 1e-4) { a.yaw = Math.atan2(vx, vz); a.pitch = damp(a.pitch, Math.atan2(vy, vh), 14, dt); }
+    g.rotation.set(-a.pitch, a.yaw, 0, 'YXZ'); sp.dir.set(Math.sin(a.yaw), 0, Math.cos(a.yaw));
+    if (u >= 1) {
+      const clip = kind === 'viper' ? 'Strike' : 'Lunge';
+      a.phase = 'strike'; a.t = 0; a.len = (sp.clipDuration(clip) - P.clipFrom[kind]) / P.clipRate[kind];
+      summonPlay(sp, clip, P.clipFrom[kind], P.clipRate[kind]);
+    }
+    return;
+  }
+  if (a.phase === 'strike') {
+    a.pitch = damp(a.pitch, 0, 10, dt);
+    const dx = a.dest.x - g.position.x, dz = a.dest.z - g.position.z;
+    if (Math.hypot(dx, dz) > 0.2) a.yaw = dampAngle(a.yaw, Math.atan2(dx, dz), 12, dt);
+    g.rotation.set(-a.pitch, a.yaw, 0, 'YXZ');
+    if (!a.hit && a.t >= (P.hitAt[kind] - P.clipFrom[kind]) / P.clipRate[kind]) { a.hit = true; summonHit(sp, a); }
+    if (a.t >= a.len) {
+      if (kind === 'viper') { a.phase = 'after'; a.t = 0; sp.play('TongueFlick', true); } else sp.fading = 0.9;
+    }
+    return;
+  }
+  if (a.phase === 'after' && a.t > 0.75) sp.fading = 1.0;
+}
+
+// Start the attack clip with a short cross-fade (the stock 0.18 s would blur the snap, which is over in a tenth of a second).
+function summonPlay(sp, clip, from, rate) {
+  const act = sp.actions[clip];
+  if (!act) return;
+  for (const o of Object.values(sp.actions)) if (o !== act && o.isRunning()) o.fadeOut(0.05);
+  act.reset(); act.setLoop(2200 /* LoopOnce */, 1); act.clampWhenFinished = true; act.timeScale = rate; act.time = from;
+  act.fadeIn(0.05).play();
+}
+
+// the instant the strike connects
+function summonHit(sp, a) {
+  const c = a.c, hp = _suB;
+  if (sp.head) { sp.group.updateMatrixWorld(true); sp.head.getWorldPosition(hp); } else hp.copy(sp.group.position);
+  const foe = foeNear(hp.x, hp.y, hp.z, SUM.P.hitRadius + (c.foe ? 0.6 : 0));
+  const killed = foe ? foeHit(foe, sp.kind) : false;
+  a.flash = 1;
+  const smoke = G.spirits.smoke, color = sp.kind === 'viper' ? G.spirits.viperSmoke : G.spirits.foxSmoke;
+  if (smoke) for (let i = 0; i < 5; i++) {
+    _suA.set((Math.random() - 0.5) * 1.6, 0.4 + Math.random() * 0.9, (Math.random() - 0.5) * 1.6);
+    smoke.spawn({ position: hp, velocity: _suA, life: 0.7, size: 0.4, color, grow: 0.45 });
+  }
+  if (c.hit < 0) { c.hit = UP.clock; audioStrike(sp.kind, 1); } else audioStrike(sp.kind, 0.5);
+  if (killed) { c.hitFoe = true; SUM.hits++; }
+}
+
+// where the camera rides: behind and above the middle summon, off to one side, looking past it at its target
+function summonFollow(chase, c, dt) {
+  const lead = c.spirits[Math.floor(c.spirits.length / 2)];
+  if (!lead || !lead.alive || !lead.vf) return false;
+  const a = lead.vf, g = lead.group.position, P = SUM.P.cam, cam = SUM.cam, striking = a.phase !== 'leap';
+  let dx = a.dest.x - a.from.x, dz = a.dest.z - a.from.z; const dl = Math.hypot(dx, dz) || 1; dx /= dl; dz /= dl;
+  const back = striking ? P.back * 0.78 : P.back;
+  _suC.set(g.x - dx * back + dz * P.side, g.y + P.up, g.z - dz * back - dx * P.side);
+  _suD.copy(g).lerp(a.dest, striking ? 0.6 : P.toTarget); _suD.y += 0.15;
+  // the stock camera eases toward its target (rate 6.5/s while summoning); lead it by the summon's speed so it keeps up
+  if (cam.has && dt > 1e-4) { _suA.copy(g).sub(cam.prev).multiplyScalar(1 / dt); cam.v.lerp(_suA, 1 - Math.exp(-dt * 12)); } else cam.v.set(0, 0, 0);
+  cam.prev.copy(g); cam.has = true;
+  _suC.addScaledVector(cam.v, 0.75 / 6.5); _suD.addScaledVector(cam.v, 0.75 / 6.5);
+  const floor = foeGround(_suC.x, _suC.z) + 0.6; if (_suC.y < floor) _suC.y = floor;
+  chase.summonPos.copy(_suC); chase.summonLook.copy(_suD);
+  return true;
+}
+
+// ============================================================================
+// 49 dragon — the mirror serpent that roams the plain.
+//
+// models/dragon.glb is a sculpture: a long body of mirror panes in lead came,
+// lying in a hook on the ground with its neck reared and its head high. It has
+// no skeleton and no animation. Here it is given a spine and made to travel:
+//   • the body's centre line was traced through the sculpture once (the 53
+//     points below, tail to head, in the model's own units); every vertex is
+//     bound to the two nearest points on it, so the mesh becomes a skinned one
+//     with 53 bones without touching the file
+//   • on the ground it moves as a snake does, by lateral undulation: the head
+//     end steers a winding track and every part of the body behind passes
+//     through the same points of that track in turn — nothing slides sideways
+//   • the neck rises out of that track in a curve of its own and sways slowly,
+//     the head held steadier than the body that carries it
+//   • it wanders the moor beyond the stones, keeping to dry ground
+// ============================================================================
+
+const DRAGON_LINE = [-62.44,2.39,-31.52,-60.05,2.34,-28.55,-57.67,2.31,-25.57,-55.3,2.32,-22.58,-52.96,2.36,-19.58,-50.65,2.41,-16.55,-48.42,2.47,-13.46,-46.28,2.53,-10.31,-44.22,2.6,-7.11,-42.19,2.67,-3.88,-40.13,2.75,-0.68,-37.96,2.85,2.46,-35.7,2.95,5.52,-33.33,3.06,8.5,-30.82,3.17,11.37,-28.11,3.29,14.04,-25.19,3.42,16.48,-22.06,3.56,18.64,-18.77,3.71,20.56,-15.35,3.85,22.22,-11.8,3.98,23.61,-8.12,4.13,24.57,-4.34,4.32,24.92,-0.56,4.57,24.6,3.1,4.88,23.61,6.66,5.18,22.29,10.23,5.35,20.96,13.89,5.35,19.91,17.61,5.16,19.14,21.21,4.83,17.96,23.8,4.41,15.33,24.83,4.25,11.69,25.91,4.61,8.07,27.86,5.48,4.93,29.99,6.62,1.99,31.53,7.98,-1.2,32.34,9.55,-4.57,32.72,11.37,-7.9,32.88,13.52,-11.04,32.93,15.94,-13.97,32.76,18.62,-16.67,32.27,21.43,-19.2,31.24,24.28,-21.5,29.63,27.08,-23.49,27.53,29.82,-25.12,25.17,32.52,-26.39,22.66,35.22,-27.33,20.03,37.91,-27.91,17.29,40.55,-28.16,14.41,43.04,-28.12,11.38,45.34,-27.88,8.18,47.36,-27.5,4.87,49.21,-27.06];
+const DRAGON_LIFT = 35;                 // the point where the body leaves the ground and becomes neck
+
+const DRG = {
+  ready: false, root: null, bones: [], n: DRAGON_LINE.length / 3, s: null, hArc: null,
+  x: 0, z: 0, base: 0, neck: 0, dist: 0, speed: 0, turn: 0, tx: null, tz: null, at: 0, count: 0,
+  P: {
+    scale: 0.185,                       // model units → metres: about 37 m from tail to head
+    speed: 3.3, wave: 16, swing: 0.7,   // m/s; metres per bend of its track; how far the heading swings each way (rad)
+    ringIn: 58, ringOut: 172,           // where it roams: metres from the home stone
+    rear: 1.1, sway: 1.1,               // how steeply the neck climbs before it bends over, rad; its side-to-side sway, metres at the head
+  },
+};
+const DRG_TRAIL = 200, DRG_STEP = 0.2;
+let _dr = null;
+
+function setupDragon() {
+  fetch('./models/dragon.glb').then((r) => { if (!r.ok) throw new Error('dragon.glb ' + r.status); return r.arrayBuffer(); })
+    .then((buf) => { try { buildDragon(buf); } catch (e) { warn('dragon', e); UP.errors && UP.errors.push('dragon: ' + e.message); } })
+    .catch((e) => warn('dragon not loaded', e));
+}
+
+function buildDragon(buf) {
+  const dv = new DataView(buf);
+  if (dv.getUint32(0, true) !== 0x46546c67) throw new Error('not a GLB');
+  const jl = dv.getUint32(12, true), json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 20, jl))), bin = 20 + jl + 8;
+  const acc = (i) => {
+    const a = json.accessors[i], v = json.bufferViews[a.bufferView], off = bin + (v.byteOffset || 0) + (a.byteOffset || 0), n = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 }[a.type];
+    if (a.componentType === 5126) return new Float32Array(buf.slice(off, off + a.count * n * 4));
+    if (a.componentType === 5123) return new Uint16Array(buf.slice(off, off + a.count * n * 2));
+    if (a.componentType === 5125) return new Uint32Array(buf.slice(off, off + a.count * n * 4));
+    throw new Error('accessor type ' + a.componentType);
+  };
+  const N = DRG.n, L = DRAGON_LINE, P = DRG.P;
+  // arc length along the spine, and the level distance covered by the neck
+  const s = new Float32Array(N), hArc = new Float32Array(N);
+  for (let i = 1; i < N; i++) {
+    const dx = L[i * 3] - L[i * 3 - 3], dy = L[i * 3 + 1] - L[i * 3 - 2], dz = L[i * 3 + 2] - L[i * 3 - 1];
+    s[i] = s[i - 1] + Math.hypot(dx, dy, dz); hArc[i] = i > DRAGON_LIFT ? hArc[i - 1] + Math.hypot(dx, dz) : 0;
+  }
+  DRG.s = s; DRG.hArc = hArc;
+
+  // ---- gather the sculpture by material; the head and its eyes ride the last bone, everything else is bound along the spine
+  const groups = new Map();
+  for (const node of json.nodes) {
+    if (node.mesh === undefined) continue;
+    const t = node.translation || [0, 0, 0], head = /^(Head|Eye|Nostril)/.test(node.name || '');
+    for (const prim of json.meshes[node.mesh].primitives) {
+      const pos = acc(prim.attributes.POSITION), nor = acc(prim.attributes.NORMAL), idx = acc(prim.indices), m = prim.material || 0;
+      let g = groups.get(m); if (!g) { g = { pos: [], nor: [], idx: [], si: [], sw: [], count: 0 }; groups.set(m, g); }
+      const n = pos.length / 3;
+      for (let i = 0; i < n; i++) {
+        const x = pos[i * 3] + t[0], y = pos[i * 3 + 1] + t[1], z = pos[i * 3 + 2] + t[2];
+        g.pos.push(x, y, z); g.nor.push(nor[i * 3], nor[i * 3 + 1], nor[i * 3 + 2]);
+        if (head) { g.si.push(N - 1, 0, 0, 0); g.sw.push(1, 0, 0, 0); continue; }
+        // nearest point on the spine
+        let best = 1e9, bj = 0, bt = 0;
+        for (let j = 0; j < N - 1; j++) {
+          const ax = L[j * 3], ay = L[j * 3 + 1], az = L[j * 3 + 2], ex = L[j * 3 + 3] - ax, ey = L[j * 3 + 4] - ay, ez = L[j * 3 + 5] - az;
+          const u = clamp01(((x - ax) * ex + (y - ay) * ey + (z - az) * ez) / (ex * ex + ey * ey + ez * ez));
+          const d = Math.hypot(ax + ex * u - x, ay + ey * u - y, az + ez * u - z);
+          if (d < best) { best = d; bj = j; bt = u; }
+        }
+        g.si.push(bj, bj + 1, 0, 0); g.sw.push(1 - bt, bt, 0, 0);
+      }
+      for (let i = 0; i < idx.length; i++) g.idx.push(idx[i] + g.count);
+      g.count += n;
+    }
+  }
+
+  // ---- the classes for a skinned mesh, borrowed from the raven (the bundle does not export them by name)
+  const anyBone = Object.values(BIRD.bones)[0]; let top = anyBone, skinned = null;
+  while (top.parent && !top.parent.isScene) top = top.parent;
+  top.traverse((o) => { if (o.isSkinnedMesh && !skinned) skinned = o; });
+  if (!skinned) throw new Error('no skinned mesh to borrow classes from');
+  const Bone = anyBone.constructor, SkinnedMesh = skinned.constructor, Skeleton = skinned.skeleton.constructor;
+
+  // ---- bones along the spine, each carrying the frame of the body there
+  _dr = { m: new T.Matrix4(), q: new Float32Array(N * 3), t: new T.Vector3(), b: new T.Vector3(), n: new T.Vector3(), p: { x: 0, z: 0 } };
+  const root = new T.Group(); root.name = 'violet-dragon'; root.scale.setScalar(P.scale);
+  const bones = [];
+  for (let i = 0; i < N; i++) { const b = new Bone(); b.name = 'spine' + i; root.add(b); bones.push(b); }
+  DRG.root = root; DRG.bones = bones;
+  dragonFrames(L, 1);                               // the bind pose: the sculpture as it was made
+  root.updateMatrixWorld(true);
+  const skeleton = new Skeleton(bones);
+  for (const [mi, g] of groups) {
+    const geo = new T.BufferGeometry();
+    geo.setAttribute('position', new T.BufferAttribute(new Float32Array(g.pos), 3));
+    geo.setAttribute('normal', new T.BufferAttribute(new Float32Array(g.nor), 3));
+    geo.setAttribute('skinIndex', new T.BufferAttribute(new Uint16Array(g.si), 4));
+    geo.setAttribute('skinWeight', new T.BufferAttribute(new Float32Array(g.sw), 4));
+    geo.setIndex(new T.BufferAttribute(g.count > 65535 ? new Uint32Array(g.idx) : new Uint16Array(g.idx), 1));
+    const src = json.materials[mi] || {}, pbr = src.pbrMetallicRoughness || {}, c = pbr.baseColorFactor || [1, 1, 1, 1];
+    const mat = new T.MeshPhysicalMaterial({ color: new T.Color(c[0], c[1], c[2]), metalness: pbr.metallicFactor === undefined ? 1 : pbr.metallicFactor, roughness: pbr.roughnessFactor === undefined ? 1 : pbr.roughnessFactor, side: 2 });
+    if (src.emissiveFactor) {
+      mat.emissive = new T.Color(src.emissiveFactor[0], src.emissiveFactor[1], src.emissiveFactor[2]);
+      const es = src.extensions && src.extensions.KHR_materials_emissive_strength; mat.emissiveIntensity = es ? es.emissiveStrength : 1;
+    }
+    mat.envMapIntensity = 1.5; mat.name = src.name || 'dragon'; mat.userData.rough = mat.roughness; (DRG.mats = DRG.mats || []).push(mat);
+    const mesh = new SkinnedMesh(geo, mat);
+    mesh.frustumCulled = false; mesh.castShadow = UP.tier.name !== 'low'; mesh.receiveShadow = false; mesh.name = 'violet-dragon-' + (src.name || mi);
+    root.add(mesh); mesh.bind(skeleton);
+  }
+  G.scene.add(root);
+
+  // ---- somewhere to start, with its body laid out behind it
+  DRG.tx = new Float32Array(DRG_TRAIL); DRG.tz = new Float32Array(DRG_TRAIL);
+  for (let tries = 0; tries < 80; tries++) {
+    const a = Math.random() * TAU, r = lerp(P.ringIn + 25, P.ringOut - 25, Math.random());
+    DRG.x = Math.cos(a) * r; DRG.z = Math.sin(a) * r; DRG.base = a + Math.PI / 2 + (Math.random() < 0.5 ? 0 : Math.PI);       // along the ring
+    if (landHeight(DRG.x, DRG.z) > LAND.waterLevel + 0.6) break;
+  }
+  DRG.neck = DRG.base; DRG.speed = P.speed; DRG.at = 0; DRG.count = DRG_TRAIL;
+  for (let k = 0; k < DRG_TRAIL; k++) { const i = (DRG_TRAIL - k) % DRG_TRAIL; DRG.tx[i] = DRG.x - Math.sin(DRG.base) * k * DRG_STEP; DRG.tz[i] = DRG.z - Math.cos(DRG.base) * k * DRG_STEP; }
+  DRG.ready = true;
+  updateDragon(0);
+}
+
+// Set every bone from a spine given as x,y,z triples (in units of 1/scale metres). The frame at each
+// point: its forward is along the spine; on the ground its up is the world's, squared to the spine;
+// up the neck the frame is carried along without twisting. The same rule poses the sculpture and
+// the living thing, which is what keeps its belly down and its crest up.
+function dragonFrames(q, unit) {
+  const N = DRG.n, o = _dr, m = o.m, t = o.t, b = o.b, n = o.n;
+  for (let i = 0; i < N; i++) {
+    const a = Math.max(i - 1, 0), c = Math.min(i + 1, N - 1);
+    t.set(q[c * 3] - q[a * 3], q[c * 3 + 1] - q[a * 3 + 1], q[c * 3 + 2] - q[a * 3 + 2]).normalize();
+    if (i <= DRAGON_LIFT) b.set(0, 1, 0);
+    b.addScaledVector(t, -b.dot(t)).normalize();          // on the ground: world up, squared; on the neck: the last up, carried on
+    n.crossVectors(b, t);
+    m.makeBasis(n, b, t);
+    const bone = DRG.bones[i];
+    bone.quaternion.setFromRotationMatrix(m);
+    bone.position.set(q[i * 3] * unit, q[i * 3 + 1] * unit, q[i * 3 + 2] * unit);
+  }
+}
+
+function dragonTrail(D, out) {
+  let x0 = DRG.x, z0 = DRG.z, acc = 0;
+  for (let k = 0; k < DRG.count; k++) {
+    const i = (DRG.at - k + DRG_TRAIL) % DRG_TRAIL, x1 = DRG.tx[i], z1 = DRG.tz[i], d = Math.hypot(x1 - x0, z1 - z0);
+    if (acc + d >= D) { const u = d > 1e-6 ? (D - acc) / d : 0; out.x = x0 + (x1 - x0) * u; out.z = z0 + (z1 - z0) * u; return; }
+    acc += d; x0 = x1; z0 = z1;
+  }
+  out.x = x0; out.z = z0;
+}
+
+function updateDragon(dt) {
+  if (!DRG.ready) return;
+  // From far off a mirror pane is a single pixel of moon, and the bloom spreads one pixel into a square.
+  // So the panes are a little duller the farther away they are seen from.
+  if (DRG.mats) { const far = smooth(120, 380, Math.hypot(G.camera.position.x - DRG.x, G.camera.position.z - DRG.z)); for (const m of DRG.mats) { m.envMapIntensity = lerp(1.5, 0.35, far); m.roughness = lerp(m.userData.rough, Math.max(m.userData.rough, 0.5), far); } }
+  const P = DRG.P, k = P.scale, N = DRG.n, L = DRAGON_LINE, q = _dr.q, t = UP.clock;
+  if (dt > 0) {
+    // ---- where it is going: a slow wander, bent away from water, from the stones and from the edge of its range
+    let turn = (vnoise2(t * 0.07, 3.3, 71) - 0.5) * 0.5;
+    const r = Math.hypot(DRG.x, DRG.z);
+    let blocked = r > P.ringOut || r < P.ringIn;
+    for (const d of [9, 18]) { if (blocked) break; const ax = DRG.x + Math.sin(DRG.base) * d, az = DRG.z + Math.cos(DRG.base) * d, ar = Math.hypot(ax, az); blocked = ar > P.ringOut || ar < P.ringIn || landHeight(ax, az) < LAND.waterLevel + 0.35; }
+    if (blocked) {
+      // swing round toward the middle of its range, always the same way until clear
+      const mid = (P.ringIn + P.ringOut) / 2, want = Math.atan2(-DRG.x, -DRG.z) + (r < mid ? Math.PI : 0);
+      if (!DRG.turn) DRG.turn = Math.sign(wrapPi(want - DRG.base)) || 1;
+      turn = DRG.turn * 0.42;
+    } else DRG.turn = 0;
+    DRG.base = wrapPi(DRG.base + turn * dt);
+    DRG.speed = damp(DRG.speed, P.speed * (0.8 + 0.5 * vnoise2(t * 0.11, 9.1, 73)), 0.8, dt);
+    // ---- the winding track: the heading swings from side to side with distance covered
+    DRG.dist += DRG.speed * dt;
+    const psi = DRG.base + P.swing * Math.sin((DRG.dist / P.wave) * TAU);
+    DRG.x += Math.sin(psi) * DRG.speed * dt; DRG.z += Math.cos(psi) * DRG.speed * dt;
+    DRG.neck = dampAngle(DRG.neck, DRG.base + 0.3 * P.swing * Math.sin((DRG.dist / P.wave) * TAU), 1.6, dt);
+    const i = DRG.at;
+    if (Math.hypot(DRG.x - DRG.tx[i], DRG.z - DRG.tz[i]) >= DRG_STEP) { const j = (i + 1) % DRG_TRAIL; DRG.tx[j] = DRG.x; DRG.tz[j] = DRG.z; DRG.at = j; DRG.count = Math.min(DRG_TRAIL, DRG.count + 1); }
+  }
+  // ---- the spine: the body along the track it has already travelled, the neck rising ahead of it
+  const sL = DRG.s[DRAGON_LIFT], inv = 1 / k, p = _dr.p;
+  let liftY = 0;
+  for (let i = 0; i <= DRAGON_LIFT; i++) {
+    dragonTrail((sL - DRG.s[i]) * k, p);
+    const y = Math.max(landHeight(p.x, p.z), LAND.waterLevel - 0.3) + L[i * 3 + 1] * k;
+    q[i * 3] = p.x * inv; q[i * 3 + 1] = y * inv; q[i * 3 + 2] = p.z * inv;
+    if (i === DRAGON_LIFT) liftY = y;
+  }
+  const fx = Math.sin(DRG.neck), fz = Math.cos(DRG.neck), top = DRG.s[N - 1] - sL;
+  const sway = P.sway * (Math.sin(t * 0.5) + 0.35 * Math.sin(t * 1.3 + 1));
+  // the neck leaves the ground, climbs, and arches over at the top, so the head rides level and looks where it is going.
+  // Each joint keeps its own length; only the angle it climbs at changes along the neck.
+  const rear = P.rear + 0.09 * Math.sin(t * 0.31);
+  let ahead = 0, up = 0;
+  for (let i = DRAGON_LIFT + 1; i < N; i++) {
+    const u = (DRG.s[i] - sL) / top, um = ((DRG.s[i] + DRG.s[i - 1]) / 2 - sL) / top, ds = (DRG.s[i] - DRG.s[i - 1]) * k;
+    const climb = rear * smooth(0, 0.18, um) * (1 - 1.5 * smooth(0.5, 0.97, um));       // up, over, and a little down again: the head is carried level
+    ahead += Math.cos(climb) * ds; up += Math.sin(climb) * ds;
+    const w = Math.pow(u, 1.6);
+    const x = DRG.x + fx * ahead + fz * sway * w, z = DRG.z + fz * ahead - fx * sway * w;
+    q[i * 3] = x * inv; q[i * 3 + 1] = (liftY + up + 0.25 * w * Math.sin(t * 0.8)) * inv; q[i * 3 + 2] = z * inv;
+  }
+  dragonFrames(q, 1);
 }
 
 // ============================================================================
@@ -1719,25 +2743,296 @@ function makeNoiseTexture(N) {
 }
 
 // ============================================================================
-// 60 land — the moor itself.
+// 58 world — the shape of the land, in one place.
+//
+// The stock game was a 210 m disc of low moor. The world is now five times as
+// far across: the same moor at its heart (unchanged, so the stones stand where
+// they stood), rolling ground and crags beyond it, a long lake lying toward
+// the moon, and a rim of foothills rising to mountains where the map ends.
+//
+// The land is one function, landHeight(x, z), written twice with the same
+// numbers:
+//   • in JavaScript — what she, the camera, the crawlers and the dragon stand
+//     on and collide with
+//   • in GLSL — run once at start-up on the graphics card to bake two maps
+//     (near: the whole flyable world; far: the mountains around it), each
+//     holding height, grass cover and the ground's normal. Everything drawn —
+//     terrain, water, grass — reads those maps, so they agree with each other
+//     to the texel and with the JavaScript to a few centimetres.
+// The noise is integer-hashed, so the two versions match bit for bit apart
+// from float rounding (window.__violet.up.worldCheck() measures it).
+// There is one water level: wherever the land dips below it there is water.
+// ============================================================================
+
+const WORLD = {
+  R: 1050,                         // how far she can fly from the home stone
+  half: 1280, far: 7168,           // half-widths of the near and the far map, metres
+  water: -1.7,
+  lake: { x: -190, z: -610, a: 420, b: 250, rot: 0.42 },
+  isles: [[-250, -655, 46, 6.5], [-95, -565, 23, 3.4], [-330, -530, 15, 2.1]],       // x, z, reach, height above the water
+  snow: { x: 330, z: 640, r: 250 },                                                  // the high basin where the storm sits
+  nearRT: null, farRT: null,
+};
+
+// ---- the stock game's own value noise (cubic fade, same integer hash), needed for its fine relief
+function stockNoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi, u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  return lerp(lerp(hash2(xi, yi), hash2(xi + 1, yi), u), lerp(hash2(xi, yi + 1), hash2(xi + 1, yi + 1), u), v);
+}
+function stockFbm(x, y, oct) { let n = 0, i = 0.5, r = 1, a = 0; for (let o = 0; o < oct; o++) { n += i * stockNoise(x * r, y * r); a += i; r *= 2.03; i *= 0.5; } return n / a; }
+
+// The land. Keep this and WORLD_GLSL's landHeight identical, line for line.
+function landHeight(x, z) {
+  const W = WORLD, wl = W.water, r = Math.hypot(x, z);
+  let h = CTX.heightAt(x, z);
+  // rolling ground and crags: none at home, growing outward; an open valley runs from the stones to the lake
+  const out = smooth(170, 520, r);
+  if (out > 0) {
+    const ll = Math.hypot(W.lake.x, W.lake.z), lx = W.lake.x / ll, lz = W.lake.z / ll;
+    const valley = smooth(160, 45, Math.abs(x * lz - z * lx)) * smooth(-40, 80, x * lx + z * lz);
+    let hill = fbm2(x / 310 + 5.3, z / 310 + 1.7, 4, 57) - 0.45;
+    if (hill < 0) hill *= 0.25;                      // swells, not hollows: the low ground stays just above the water
+    const crag = ridged2(x / 520 + 11.3, z / 520 + 5.7, 4, 131);
+    h += out * (1 - 0.85 * valley) * (2.2 + 46 * hill + 34 * Math.pow(crag, 2.2) * smooth(300, 800, r));
+  }
+  // the rim: foothills from 780 m, mountains beyond the edge of the map
+  const m = smooth(780, 1900, r);
+  if (m > 0) {
+    const th = Math.atan2(x, z);
+    const amp = 170 + 260 * fbm2(Math.cos(th) * 1.7 + 4.1, Math.sin(th) * 1.7 + 2.3, 3, 77);
+    const ridge = ridged2(x / 1500 + 3.1, z / 1500 + 7.7, 5, 211);
+    h += m * (amp * Math.pow(ridge, 1.5) + 45) + 0.035 * Math.max(r - 1100, 0);
+  }
+  // the pass and the high basin: a floor that climbs between two shoulders to a bowl under the mountains
+  {
+    const sd = Math.hypot(W.snow.x, W.snow.z), ax = W.snow.x / sd, az = W.snow.z / sd, along = x * ax + z * az, across = Math.abs(x * az - z * ax);
+    const dsn = Math.hypot(x - W.snow.x, z - W.snow.z), Rb = W.snow.r;
+    if (along > 200 && (across < 300 || dsn < Rb * 1.8)) {
+      const floorH = 3 + 39 * smooth(250, 600, along) + 4 * (fbm2(x / 55 + 7.3, z / 55 + 1.9, 3, 151) - 0.5);
+      const inPass = smooth(90, 32, across) * smooth(240, 330, along) * (1 - smooth(560, 640, along));
+      const inBasin = smooth(Rb * 1.05, Rb * 0.7, dsn);
+      h = lerp(h, floorH, Math.max(inPass, inBasin));
+      const rough = fbm2(x / 90 + 2.7, z / 90 + 8.8, 3, 157);
+      const shoulder = smooth(45, 115, across) * smooth(250, 150, across) * smooth(250, 340, along) * (1 - smooth(520, 620, along));
+      const gx = (x - W.snow.x) / Math.max(dsn, 1), gz = (z - W.snow.z) / Math.max(dsn, 1);
+      const rim = smooth(Rb * 0.8, Rb * 1.08, dsn) * smooth(Rb * 1.75, Rb * 1.25, dsn) * (1 - smooth(0.80, 0.93, -(gx * ax + gz * az)));
+      h += shoulder * (14 + 26 * smooth(250, 600, along)) * (0.6 + 0.8 * rough) + rim * (26 + 34 * rough);
+    }
+  }
+  // the lake: an uneven oval basin, shelving at its margin and deep in the middle, with three islets
+  const cs = Math.cos(W.lake.rot), sn = Math.sin(W.lake.rot), ex0 = x - W.lake.x, ez0 = z - W.lake.z;
+  const ex = (ex0 * cs + ez0 * sn) / W.lake.a, ez = (-ex0 * sn + ez0 * cs) / W.lake.b, d0 = Math.hypot(ex, ez);
+  if (d0 < 1.8) {
+    const d = d0 + 0.20 * (fbm2(x / 170 + 2.1, z / 170 + 9.4, 3, 91) - 0.5) + 0.05 * (vnoise2(x / 37, z / 37, 97) - 0.5);
+    const u = d - 1, k = smooth(0.42, 0.06, u);
+    if (k > 0) {
+      const detail = 0.5 * (stockFbm(x * 0.045 + 8, z * 0.045, 3) - 0.5);
+      const prof = u < 0 ? -(0.75 * smooth(0, -0.10, u) + 8.2 * Math.pow(smooth(-0.07, -0.6, u), 1.2)) : 13 * Math.pow(u, 1.25);
+      let hl = wl + prof + detail * (0.35 + 0.65 * smooth(-0.02, 0.2, u));
+      for (const [ix, iz, ir, ih] of W.isles) {
+        const di = Math.hypot(x - ix, z - iz) * (1 + 0.3 * (vnoise2(x / 19 + 3.3, z / 19 + 7.1, 173) - 0.5));
+        if (di < ir * 1.3) hl = lerp(hl, wl + 0.3 + ih * Math.pow(smooth(ir * 0.78, ir * 0.12, di), 1.4) + detail * 1.2, smooth(ir * 1.3, ir * 0.66, di));
+      }
+      h = lerp(h, hl, k);
+    }
+  }
+  // the pools of the home moor get a real bed
+  if (h < wl) h = wl - (wl - h) * lerp(1, 2.4, 1 - smooth(230, 330, r));
+  return h;
+}
+
+// How deep in the storm a place is: 0 on the moor, rising up the pass, 1 in the basin.
+function snowAt(x, z) {
+  const W = WORLD, sd = Math.hypot(W.snow.x, W.snow.z), ax = W.snow.x / sd, az = W.snow.z / sd, along = x * ax + z * az, across = Math.abs(x * az - z * ax);
+  const dx = x - W.snow.x, dz = z - W.snow.z, dsn = Math.hypot(dx, dz), R = W.snow.r;
+  const wide = 1 - smooth(0.55, 0.9, -(dx * ax + dz * az) / Math.max(dsn, 1));          // everywhere but the side that opens on the pass
+  return Math.max(smooth(330, 520, along) * smooth(150, 70, across) * (1 - smooth(600, 700, along)), smooth(R * (1.3 + 0.6 * wide), R * (0.85 + 0.5 * wide), dsn));
+}
+// the same in GLSL; sm is a smoothstep that also takes its edges high-to-low
+const snowBody = (sm, C, D, R) => `
+    float along = dot(p, ${D}), across = abs(p.x * ${D}.y - p.y * ${D}.x);
+    vec2 sd = p - ${C}; float dsn = length(sd);
+    float wide = 1.0 - ${sm}(0.55, 0.9, -dot(sd, ${D}) / max(dsn, 1.0));
+    return max(${sm}(330.0, 520.0, along) * ${sm}(150.0, 70.0, across) * (1.0 - ${sm}(600.0, 700.0, along)), ${sm}(${R} * (1.3 + 0.6 * wide), ${R} * (0.85 + 0.5 * wide), dsn));`;
+
+const WORLD_GLSL = /* glsl */ `
+  const float W_WATER = ${WORLD.water.toFixed(3)};
+  const vec2 LAKE_C = vec2(${WORLD.lake.x.toFixed(1)}, ${WORLD.lake.z.toFixed(1)});
+  const vec2 LAKE_DIR = vec2(${(WORLD.lake.x / Math.hypot(WORLD.lake.x, WORLD.lake.z)).toFixed(8)}, ${(WORLD.lake.z / Math.hypot(WORLD.lake.x, WORLD.lake.z)).toFixed(8)});
+  const vec2 LAKE_CS = vec2(${Math.cos(WORLD.lake.rot).toFixed(8)}, ${Math.sin(WORLD.lake.rot).toFixed(8)});
+  const vec2 LAKE_AB = vec2(${WORLD.lake.a.toFixed(1)}, ${WORLD.lake.b.toFixed(1)});
+  const vec2 SNOW_C = vec2(${WORLD.snow.x.toFixed(1)}, ${WORLD.snow.z.toFixed(1)});
+  const vec2 SNOW_DIR = vec2(${(WORLD.snow.x / Math.hypot(WORLD.snow.x, WORLD.snow.z)).toFixed(8)}, ${(WORLD.snow.z / Math.hypot(WORLD.snow.x, WORLD.snow.z)).toFixed(8)});
+  const float SNOW_R = ${WORLD.snow.r.toFixed(1)};
+  float lhash(int x, int y, int seed) {
+    uint h = uint(x) * 374761393u + uint(y) * 668265263u + uint(seed) * 1442695041u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h ^= h >> 16u;
+    return float(h) / 4294967296.0;
+  }
+  float lsm(float a, float b, float x) { float t = clamp((x - a) / (b - a), 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
+  float lvn(vec2 p, int seed) {
+    vec2 i = floor(p), f = p - i, u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    int x = int(i.x), y = int(i.y);
+    return mix(mix(lhash(x, y, seed), lhash(x + 1, y, seed), u.x), mix(lhash(x, y + 1, seed), lhash(x + 1, y + 1, seed), u.x), u.y);
+  }
+  float lvc(vec2 p) {
+    vec2 i = floor(p), f = p - i, u = f * f * (3.0 - 2.0 * f);
+    int x = int(i.x), y = int(i.y);
+    return mix(mix(lhash(x, y, 0), lhash(x + 1, y, 0), u.x), mix(lhash(x, y + 1, 0), lhash(x + 1, y + 1, 0), u.x), u.y);
+  }
+  float lfbm(vec2 p, int oct, int seed) { float s = 0.0, a = 0.5, n = 0.0, f = 1.0; for (int i = 0; i < oct; i++) { s += a * lvn(p * f, seed + i * 17); n += a; a *= 0.5; f *= 2.0; } return s / n; }
+  float lridged(vec2 p, int oct, int seed) { float s = 0.0, a = 0.5, n = 0.0, f = 1.0; for (int i = 0; i < oct; i++) { float v = 1.0 - abs(lvn(p * f, seed + i * 31) * 2.0 - 1.0); s += a * v * v; n += a; a *= 0.5; f *= 2.0; } return s / n; }
+  float lstock(vec2 p, int oct) { float n = 0.0, i = 0.5, r = 1.0, a = 0.0; for (int o = 0; o < oct; o++) { n += i * lvc(p * r); a += i; r *= 2.03; i *= 0.5; } return n / a; }
+  float stockHeight(vec2 p) { return (lstock(vec2(p.x * 0.012 + 2.2, p.y * 0.012 - 0.7), 4) - 0.42) * 5.5 + (lstock(vec2(p.x * 0.045 + 8.0, p.y * 0.045), 3) - 0.5) * 1.15; }
+  float landHeight(vec2 p) {
+    float r = length(p);
+    float h = stockHeight(p);
+    float outw = lsm(170.0, 520.0, r);
+    if (outw > 0.0) {
+      float valley = lsm(160.0, 45.0, abs(p.x * LAKE_DIR.y - p.y * LAKE_DIR.x)) * lsm(-40.0, 80.0, dot(p, LAKE_DIR));
+      float hill = lfbm(p / 310.0 + vec2(5.3, 1.7), 4, 57) - 0.45;
+      if (hill < 0.0) hill *= 0.25;
+      float crag = lridged(p / 520.0 + vec2(11.3, 5.7), 4, 131);
+      h += outw * (1.0 - 0.85 * valley) * (2.2 + 46.0 * hill + 34.0 * pow(crag, 2.2) * lsm(300.0, 800.0, r));
+    }
+    float m = lsm(780.0, 1900.0, r);
+    if (m > 0.0) {
+      float th = atan(p.x, p.y);
+      float amp = 170.0 + 260.0 * lfbm(vec2(cos(th), sin(th)) * 1.7 + vec2(4.1, 2.3), 3, 77);
+      float ridge = lridged(p / 1500.0 + vec2(3.1, 7.7), 5, 211);
+      h += m * (amp * pow(ridge, 1.5) + 45.0) + 0.035 * max(r - 1100.0, 0.0);
+    }
+    {
+      float along = dot(p, SNOW_DIR), across = abs(p.x * SNOW_DIR.y - p.y * SNOW_DIR.x), dsn = distance(p, SNOW_C);
+      if (along > 200.0 && (across < 300.0 || dsn < SNOW_R * 1.8)) {
+        float floorH = 3.0 + 39.0 * lsm(250.0, 600.0, along) + 4.0 * (lfbm(p / 55.0 + vec2(7.3, 1.9), 3, 151) - 0.5);
+        float inPass = lsm(90.0, 32.0, across) * lsm(240.0, 330.0, along) * (1.0 - lsm(560.0, 640.0, along));
+        float inBasin = lsm(SNOW_R * 1.05, SNOW_R * 0.7, dsn);
+        h = mix(h, floorH, max(inPass, inBasin));
+        float rough = lfbm(p / 90.0 + vec2(2.7, 8.8), 3, 157);
+        float shoulder = lsm(45.0, 115.0, across) * lsm(250.0, 150.0, across) * lsm(250.0, 340.0, along) * (1.0 - lsm(520.0, 620.0, along));
+        vec2 gd = (p - SNOW_C) / max(dsn, 1.0);
+        float rim = lsm(SNOW_R * 0.8, SNOW_R * 1.08, dsn) * lsm(SNOW_R * 1.75, SNOW_R * 1.25, dsn) * (1.0 - lsm(0.80, 0.93, -dot(gd, SNOW_DIR)));
+        h += shoulder * (14.0 + 26.0 * lsm(250.0, 600.0, along)) * (0.6 + 0.8 * rough) + rim * (26.0 + 34.0 * rough);
+      }
+    }
+    vec2 e0 = p - LAKE_C;
+    vec2 e = vec2(e0.x * LAKE_CS.x + e0.y * LAKE_CS.y, -e0.x * LAKE_CS.y + e0.y * LAKE_CS.x) / LAKE_AB;
+    float d0 = length(e);
+    if (d0 < 1.8) {
+      float d = d0 + 0.20 * (lfbm(p / 170.0 + vec2(2.1, 9.4), 3, 91) - 0.5) + 0.05 * (lvn(p / 37.0, 97) - 0.5);
+      float u = d - 1.0, k = lsm(0.42, 0.06, u);
+      if (k > 0.0) {
+        float detail = 0.5 * (lstock(vec2(p.x * 0.045 + 8.0, p.y * 0.045), 3) - 0.5);
+        float prof = u < 0.0 ? -(0.75 * lsm(0.0, -0.10, u) + 8.2 * pow(lsm(-0.07, -0.6, u), 1.2)) : 13.0 * pow(u, 1.25);
+        float hl = W_WATER + prof + detail * (0.35 + 0.65 * lsm(-0.02, 0.2, u));
+        float isleWarp = 1.0 + 0.3 * (lvn(p / 19.0 + vec2(3.3, 7.1), 173) - 0.5);
+${WORLD.isles.map(([ix, iz, ir, ih]) => `        { float di = distance(p, vec2(${ix.toFixed(1)}, ${iz.toFixed(1)})) * isleWarp; if (di < ${(ir * 1.3).toFixed(2)}) hl = mix(hl, W_WATER + 0.3 + ${ih.toFixed(2)} * pow(lsm(${(ir * 0.78).toFixed(2)}, ${(ir * 0.12).toFixed(2)}, di), 1.4) + detail * 1.2, lsm(${(ir * 1.3).toFixed(2)}, ${(ir * 0.66).toFixed(2)}, di)); }`).join('\n')}
+        h = mix(h, hl, k);
+      }
+    }
+    if (h < W_WATER) h = W_WATER - (W_WATER - h) * mix(1.0, 2.4, 1.0 - lsm(230.0, 330.0, r));
+    return h;
+  }
+  float snowAt(vec2 p) {${snowBody('lsm', 'SNOW_C', 'SNOW_DIR', 'SNOW_R')}
+  }`;
+
+// the storm's reach, for shaders that do not carry the whole land function
+const SNOW_GLSL = /* glsl */ `
+  const vec2 SNOWF_C = vec2(${WORLD.snow.x.toFixed(1)}, ${WORLD.snow.z.toFixed(1)});
+  const vec2 SNOWF_D = vec2(${(WORLD.snow.x / Math.hypot(WORLD.snow.x, WORLD.snow.z)).toFixed(8)}, ${(WORLD.snow.z / Math.hypot(WORLD.snow.x, WORLD.snow.z)).toFixed(8)});
+  const float SNOWF_R = ${WORLD.snow.r.toFixed(1)};
+  float snowSm(float a, float b, float x) { float t = clamp((x - a) / (b - a), 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
+  float snowAt(vec2 p) {${snowBody('snowSm', 'SNOWF_C', 'SNOWF_D', 'SNOWF_R')}
+  }`;
+
+// what every shader that needs the land includes: the two maps, and how to read them
+const WORLD_TAP_GLSL = /* glsl */ `
+  uniform sampler2D uWorld; uniform sampler2D uWorldFar; uniform vec2 uWorldHalf;
+  // rgba = height, grass cover, normal.x, normal.z
+  vec4 worldTap(vec2 p) {
+    vec4 a = texture2D(uWorld, p / (2.0 * uWorldHalf.x) + 0.5);
+    vec4 b = texture2D(uWorldFar, p / (2.0 * uWorldHalf.y) + 0.5);
+    return mix(a, b, smoothstep(uWorldHalf.x - 170.0, uWorldHalf.x - 30.0, max(abs(p.x), abs(p.y))));
+  }
+  vec3 worldNormal(vec4 t) { return vec3(t.b, sqrt(max(1.0 - t.b * t.b - t.a * t.a, 0.0)), t.a); }`;
+
+// Bake the two maps on the graphics card. Runs once, at start-up, in a few milliseconds on real hardware.
+function bakeWorld() {
+  const r = G.renderer, N = UP.tier.worldMap || 1024, HALF = 1016;
+  const make = (n) => {
+    const rt = new T.WebGLRenderTarget(n, n, { type: HALF, depthBuffer: false });
+    rt.texture.minFilter = 1006; rt.texture.magFilter = 1006; rt.texture.wrapS = rt.texture.wrapT = 1001; rt.texture.generateMipmaps = false;
+    return rt;
+  };
+  const stones = []; for (let i = 0; i < 32; i++) { const s = LAND.stones[i]; stones.push(s ? new T.Vector3(s.x, s.z, s.radius) : new T.Vector3(0, 0, -1)); }
+  const mat = new T.ShaderMaterial({
+    uniforms: { uHalf: { value: 1 }, uStep: { value: 1 }, uStones: { value: stones } },
+    vertexShader: /* glsl */ `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+    fragmentShader: /* glsl */ `
+      ${WORLD_GLSL}
+      uniform float uHalf; uniform float uStep; uniform vec3 uStones[32];
+      varying vec2 vUv;
+      void main() {
+        vec2 p = (vUv * 2.0 - 1.0) * uHalf;
+        float h = landHeight(p), hx = landHeight(p + vec2(uStep, 0.0)), hz = landHeight(p + vec2(0.0, uStep));
+        vec3 n = normalize(vec3(h - hx, uStep, h - hz));
+        // where grass grows: patchy, thinning on dry knolls and high ground, none in the water or against a stone
+        float c = lsm(0.30, 0.52, lfbm(p * 0.045 + vec2(9.1, 2.7), 3, 23)) * (0.55 + 0.45 * lsm(0.25, 0.6, lfbm(p * 0.011, 2, 5)));
+        c *= lsm(W_WATER + 0.03, W_WATER + 0.22, h) * (1.0 - 0.85 * lsm(24.0, 60.0, h)) * (1.0 - lsm(0.25, 0.7, snowAt(p)));
+        for (int i = 0; i < 32; i++) { vec3 s = uStones[i]; if (s.z > 0.0) c *= lsm(s.z + 0.05, s.z + 0.6, distance(p, s.xy)); }
+        gl_FragColor = vec4(h, c, n.x, n.z);
+      }`,
+  });
+  const quad = new T.FullScreenQuad(mat), keep = r.getRenderTarget();
+  WORLD.nearRT = make(N); WORLD.farRT = make(512);
+  for (const [rt, half] of [[WORLD.nearRT, WORLD.half], [WORLD.farRT, WORLD.far]]) {
+    mat.uniforms.uHalf.value = half; mat.uniforms.uStep.value = Math.max(0.6, half / rt.width);       // half a texel
+    r.setRenderTarget(rt); quad.render(r);
+  }
+  r.setRenderTarget(keep);
+  mat.dispose();
+}
+
+// How closely the baked map agrees with landHeight(), in metres, around a few places.
+function worldCheck() {
+  const rt = WORLD.nearRT, n = rt.width, cell = (2 * WORLD.half) / n, K = 24, buf = new Uint16Array(K * K * 4), out = [];
+  for (const [cx, cz] of [[0, 0], [60, -40], [WORLD.lake.x, WORLD.lake.z], [-250, -655], [-380, -330], [400, 300], [-600, 200], [330, 640], [900, -300], [-700, -700]]) {
+    const i0 = clamp(Math.floor((cx + WORLD.half) / cell) - K / 2, 0, n - K), j0 = clamp(Math.floor((cz + WORLD.half) / cell) - K / 2, 0, n - K);
+    G.renderer.readRenderTargetPixels(rt, i0, j0, K, K, buf);
+    let worst = 0, mean = 0, lo = 1e9, hi = -1e9;
+    for (let j = 0; j < K; j++) for (let i = 0; i < K; i++) {
+      const hg = T.DataUtils.fromHalfFloat(buf[(j * K + i) * 4]), hj = landHeight(-WORLD.half + (i0 + i + 0.5) * cell, -WORLD.half + (j0 + j + 0.5) * cell), e = Math.abs(hg - hj);
+      worst = Math.max(worst, e); mean += e / (K * K); lo = Math.min(lo, hj); hi = Math.max(hi, hj);
+    }
+    out.push({ at: [cx, cz], heights: [+lo.toFixed(1), +hi.toFixed(1)], worst: +worst.toFixed(3), mean: +mean.toFixed(4) });
+  }
+  return out;
+}
+
+// ============================================================================
+// 60 land — the moor, drawn.
 //
 // Stock: one 500 m plane at 4 m per quad with a flat grey material, nine
-// truncated cones for stones, nothing beyond the fog. Here, on the same height
-// function (so flight and collision are unchanged):
-//   • terrain re-meshed at ~2 m with real shading, running out to hills 2.5 km off
-//   • a shallow tarn in the hollow the stones stand in, mirroring sky and moon
+// truncated cones for stones, nothing beyond the fog. Here, on the land that
+// 58 world defines:
+//   • terrain as rings of mesh that follow the camera: 2 m quads underfoot,
+//     doubling ring by ring out to the mountains. Each ring sits on a lattice
+//     fixed in the world and melts into the next coarser one at its edge, so
+//     nothing swims or pops as she flies; height, grass cover and the shading
+//     normal all come from the baked maps, so the light does not change with
+//     the mesh
+//   • water wherever the land is below the one water level: the tarn in the
+//     hollow the stones stand in, and the lake — mirroring sky and moon
 //   • the nine stones rebuilt as weathered menhirs (same places, same perch
 //     heights), a few more around the water, and scattered boulders
 //   • moor grass around the camera, moving in the wind and flattened by her wingbeats
-// A baked height/cover map ties these together: grass stands on it, water
-// reads its depth from it, stones and water clear the grass through it.
 // ============================================================================
 
 const LAND = {
   waterLevel: -1e9,          // set in setupLand; the flight floor and camera read it
   groundUnder: 0,            // terrain height under the bird (for sound and grass wash)
-  HM: 260, HN: 512,          // height map: ±HM metres at HN² texels
-  hmap: null, hmapTex: null,
   stones: [],                // { x, z, top, radius } — also used as flight obstacles
   uniforms: null,
   grass: null, water: null, terrain: null,
@@ -1750,35 +3045,20 @@ const LP = {
   grassBase: [0.045, 0.058, 0.030], grassTip: [0.125, 0.135, 0.078], heathTint: [0.085, 0.060, 0.072], straw: [0.200, 0.170, 0.105],
   peat: [0.020, 0.017, 0.014], rock: [0.060, 0.062, 0.066],
   windDir: [0.83, 0.56], windSpeed: 1.0,
+  beacon: 0.4,               // how bright the light over the first stone is from far off (0 = none)
 };
 
-// height of the land as drawn: stock height, a deepened tarn bed, and hills beyond the moor
-function landHeight(x, z) {
-  let h = CTX.heightAt(x, z);
-  const wl = LAND.waterLevel;
-  if (h < wl) h = wl - (wl - h) * 2.4;
-  const r = Math.hypot(x, z);
-  if (r > 240) {
-    const k = smooth(240, 900, r), far = smooth(2600, 1900, r);
-    const th = Math.atan2(x, z);
-    const amp = 150 + 230 * fbm2(Math.cos(th) * 1.7 + 4.1, Math.sin(th) * 1.7 + 2.3, 3, 77);
-    const ridge = ridged2(x / 760 + 11.3, z / 760 + 5.7, 5, 131);
-    const roll = fbm2(x / 260 + 3.3, z / 260 + 8.1, 3, 57) - 0.5;
-    h += k * far * (amp * Math.pow(ridge, 1.6) * smooth(380, 1500, r) + 26 * roll) + k * 0.035 * (r - 240) * far;
-  }
-  return h;
-}
-// bilinear read of the baked height map (inside ±HM)
-function hmapAt(x, z) {
-  const N = LAND.HN, HM = LAND.HM, fx = ((x + HM) / (2 * HM)) * N - 0.5, fz = ((z + HM) / (2 * HM)) * N - 0.5;
-  const x0 = clamp(Math.floor(fx), 0, N - 2), z0 = clamp(Math.floor(fz), 0, N - 2), tx = clamp01(fx - x0), tz = clamp01(fz - z0);
-  const a = LAND.hmap, i = z0 * N + x0;
-  return lerp(lerp(a[i], a[i + 1], tx), lerp(a[i + N], a[i + N + 1], tx), tz);
-}
+// how much a place belongs to the lake: 1 at and inside its shoreline, 0 from about 150 m back
+const LAKE_GLSL = /* glsl */ `
+  float lakeNear(vec2 p) {
+    vec2 e0 = p - vec2(${WORLD.lake.x.toFixed(1)}, ${WORLD.lake.z.toFixed(1)});
+    vec2 e = vec2(e0.x * ${Math.cos(WORLD.lake.rot).toFixed(6)} + e0.y * ${Math.sin(WORLD.lake.rot).toFixed(6)}, -e0.x * ${Math.sin(WORLD.lake.rot).toFixed(6)} + e0.y * ${Math.cos(WORLD.lake.rot).toFixed(6)}) / vec2(${WORLD.lake.a.toFixed(1)}, ${WORLD.lake.b.toFixed(1)});
+    return 1.0 - smoothstep(1.08, 1.5, length(e));
+  }`;
 
 function setupLand() {
   const g = G, scene = g.scene, tier = UP.tier;
-  LAND.waterLevel = LP.waterLevel;
+  LAND.waterLevel = WORLD.water;
   LAND.washPos = new T.Vector3();
 
   // ---- take the stock ground and stones out
@@ -1790,9 +3070,10 @@ function setupLand() {
   }
 
   stage('land.stones.plan', () => planStones(stockStones));
-  stage('land.heightmap', bakeHeightMap);
+  stage('land.world', bakeWorld);
   LAND.uniforms = {
-    uHmap: { value: LAND.hmapTex }, uHM: { value: LAND.HM }, uWaterLevel: { value: LAND.waterLevel },
+    uWorld: { value: WORLD.nearRT.texture }, uWorldFar: { value: WORLD.farRT.texture }, uWorldHalf: { value: new T.Vector2(WORLD.half, WORLD.far) },
+    uWaterLevel: { value: LAND.waterLevel }, uCamXZ: { value: new T.Vector2() },
     uDetail: { value: null }, uWind: { value: new T.Vector2(LP.windDir[0], LP.windDir[1]) },
     uBird: { value: new T.Vector3() }, uWash: { value: 0 },
   };
@@ -1800,14 +3081,17 @@ function setupLand() {
   stage('land.terrain', buildTerrain);
   stage('land.stones', buildStones);
   stage('land.rocks', buildRocks);
+  stage('land.beacon', buildBeacon);
   if (tier.water) stage('land.water', buildWater);
-  if (tier.grass > 0) stage('land.grass', buildGrass);
+  if (tier.grass > 0) stage('land.grass', () => buildGrass(false));
+  if (tier.reeds > 0) stage('land.reeds', () => buildGrass(true));
   for (const s of stockStones) { if (s.geometry) s.geometry.dispose(); }
 
-  // stones are solid to her now (the stock floor only knew the five perches)
-  const lower = g.world.height.bind(g.world);
+  // What she flies over and cannot fly through: the land (the stock floor was the old moor alone), the water,
+  // the perches and the stones.
   g.world.height = function (x, z) {
-    let h = lower(x, z);
+    let h = Math.max(landHeight(x, z) + 1.05, LAND.waterLevel + 1.0);
+    for (const p of this.perches) if (Math.hypot(x - p.x, z - p.z) < 1.25) h = Math.max(h, p.surface + 0.85);
     for (const s of LAND.stones) { const d = Math.hypot(x - s.x, z - s.z); if (d < s.radius + 0.9) h = Math.max(h, s.top + 0.85); }
     return h;
   };
@@ -1828,8 +3112,14 @@ function setupLand() {
 function updateLand(dt) {
   if (!LAND.uniforms) return;
   const f = G.flight, u = LAND.uniforms;
-  LAND.groundUnder = Math.max(CTX.heightAt(f.position.x, f.position.z), LAND.waterLevel);
+  LAND.groundUnder = Math.max(landHeight(f.position.x, f.position.z), LAND.waterLevel);
+  u.uCamXZ.value.set(G.camera.position.x, G.camera.position.z);
   LAND.wash = damp(LAND.wash, 0, 3.2, dt);
+  if (LAND.beacon) {
+    const b = LAND.beacon, d = Math.hypot(G.camera.position.x - b.mesh.position.x, G.camera.position.z - b.mesh.position.z), glow = smooth(190, 400, d);
+    b.mesh.visible = glow > 0.01 && !UP.graphicsFallback;
+    if (b.mesh.visible) { const r = Math.max(0.45, d * 0.003); b.uniforms.uGlow.value = glow * LP.beacon; b.mesh.scale.set(r, 55 + d * 0.06, r); }     // wider with distance, so it never thins to nothing
+  }
   u.uWash.value = LAND.wash; u.uBird.value.copy(LAND.washPos);
   if (LAND.grass) {
     // keep the grass patch under what the camera is looking at
@@ -1837,6 +3127,13 @@ function updateLand(dt) {
     cam.getWorldDirection(_landV);
     const k = Math.hypot(_landV.x, _landV.z) || 1;
     LAND.grass.uniforms.uCenter.value.set(cam.position.x + (_landV.x / k) * R * 0.62, cam.position.z + (_landV.z / k) * R * 0.62);
+    if (LAND.reeds) {
+      // the reeds only matter by the lake: nothing to draw elsewhere
+      const lk = WORLD.lake, Rr = LAND.reeds.radius, ex0 = cam.position.x - lk.x, ez0 = cam.position.z - lk.z, cs = Math.cos(lk.rot), sn = Math.sin(lk.rot);
+      const nearLake = Math.hypot((ex0 * cs + ez0 * sn) / (lk.a * 1.1 + 1.7 * Rr + 40), (-ex0 * sn + ez0 * cs) / (lk.b * 1.1 + 1.7 * Rr + 40)) < 1;      // inside the lake's oval, with room for the patch and the uneven shore
+      LAND.reeds.mesh.visible = nearLake && !UP.graphicsFallback;
+      if (nearLake) LAND.reeds.uniforms.uCenter.value.set(cam.position.x + (_landV.x / k) * Rr * 0.62, cam.position.z + (_landV.z / k) * Rr * 0.62);
+    }
   }
   if (LAND.water) {
     const wu = LAND.water.uniforms, now = UP.clock;
@@ -1844,37 +3141,6 @@ function updateLand(dt) {
   }
 }
 let _landV = null;
-
-// --------------------------------------------------------------- height + cover map
-function bakeHeightMap() {
-  const N = LAND.HN, HM = LAND.HM, cell = (2 * HM) / N;
-  const h = new Float32Array(N * N), cover = new Float32Array(N * N);
-  for (let j = 0; j < N; j++) {
-    const z = -HM + (j + 0.5) * cell;
-    for (let i = 0; i < N; i++) {
-      const x = -HM + (i + 0.5) * cell, k = j * N + i;
-      const y = landHeight(x, z); h[k] = y;
-      // where grass grows: patchy, thinning on the driest knolls, none in the water
-      let c = smooth(0.30, 0.52, fbm2(x * 0.045 + 9.1, z * 0.045 + 2.7, 3, 23)) * (0.55 + 0.45 * smooth(0.25, 0.6, fbm2(x * 0.011, z * 0.011, 2, 5)));
-      c *= smooth(LAND.waterLevel + 0.03, LAND.waterLevel + 0.22, y);
-      cover[k] = c;
-    }
-  }
-  // clear the ground around every stone
-  for (const s of LAND.stones) {
-    const r = s.radius + 0.55, i0 = Math.floor((s.x - r + HM) / cell), i1 = Math.ceil((s.x + r + HM) / cell), j0 = Math.floor((s.z - r + HM) / cell), j1 = Math.ceil((s.z + r + HM) / cell);
-    for (let j = Math.max(0, j0); j <= Math.min(N - 1, j1); j++) for (let i = Math.max(0, i0); i <= Math.min(N - 1, i1); i++) {
-      const d = Math.hypot(-HM + (i + 0.5) * cell - s.x, -HM + (j + 0.5) * cell - s.z);
-      cover[j * N + i] *= smooth(s.radius + 0.05, r, d);
-    }
-  }
-  LAND.hmap = h; LAND.cover = cover;
-  const data = new Uint16Array(N * N * 2);
-  for (let k = 0; k < N * N; k++) { data[k * 2] = T.DataUtils.toHalfFloat(h[k]); data[k * 2 + 1] = T.DataUtils.toHalfFloat(cover[k]); }
-  const tex = new T.DataTexture(data, N, N, 1030 /* RGFormat */, 1016 /* HalfFloatType */);
-  tex.magFilter = 1006; tex.minFilter = 1006; tex.wrapS = tex.wrapT = 1001; tex.generateMipmaps = false; tex.needsUpdate = true;
-  LAND.hmapTex = tex;
-}
 
 // Tileable detail: RG = ground normal (xz), B = ground height, A = rock height (ridged, cracked)
 function makeDetailTexture(N) {
@@ -1902,51 +3168,52 @@ function makeDetailTexture(N) {
 
 // --------------------------------------------------------------- terrain
 function buildTerrain() {
-  const tier = UP.tier, N = tier.terrainSeg, DH = 264, s0 = (2 * DH) / N;
-  // grid lines: even inside ±DH, then stretching out to the hills
-  const inner = []; for (let i = 0; i <= N; i++) inner.push(-DH + i * s0);
-  const outer = []; let p = DH, s = s0;
-  while (p < 2600) { s *= 1.07; p += s; outer.push(p); }
-  const lines = [...outer.slice().reverse().map((v) => -v), ...inner, ...outer], M = lines.length;
-  const pos = new Float32Array(M * M * 3), nor = new Float32Array(M * M * 3), hh = new Float32Array(M * M);
-  for (let j = 0; j < M; j++) for (let i = 0; i < M; i++) {
-    const x = lines[i], z = lines[j];
-    const inside = Math.abs(x) < LAND.HM - 1.5 && Math.abs(z) < LAND.HM - 1.5;
-    hh[j * M + i] = inside ? hmapAt(x, z) : landHeight(x, z);
-  }
-  for (let j = 0; j < M; j++) for (let i = 0; i < M; i++) {
-    const k = (j * M + i) * 3, x = lines[i], z = lines[j];
-    pos[k] = x; pos[k + 1] = hh[j * M + i]; pos[k + 2] = z;
-    const i0 = Math.max(0, i - 1), i1 = Math.min(M - 1, i + 1), j0 = Math.max(0, j - 1), j1 = Math.min(M - 1, j + 1);
-    const dx = (hh[j * M + i1] - hh[j * M + i0]) / (lines[i1] - lines[i0]), dz = (hh[j1 * M + i] - hh[j0 * M + i]) / (lines[j1] - lines[j0]);
-    const l = 1 / Math.hypot(dx, 1, dz);
-    nor[k] = -dx * l; nor[k + 1] = l; nor[k + 2] = -dz * l;
-  }
-  const idx = new Uint32Array((M - 1) * (M - 1) * 6); let q = 0;
-  for (let j = 0; j < M - 1; j++) for (let i = 0; i < M - 1; i++) {
-    const a = j * M + i, b = a + 1, c = a + M, d = c + 1;
-    idx[q++] = a; idx[q++] = c; idx[q++] = b; idx[q++] = b; idx[q++] = c; idx[q++] = d;
+  // Rings of M × M quads; ring k has quads of 2 m · 2^k and a hole in its middle where ring k−1 lies.
+  // A vertex holds only its lattice numbers (i, j) and its ring's spacing factor; the shader places it.
+  const tier = UP.tier, M = tier.terrainM || 64, s0 = 2, half = M / 2, H = M / 4 - 2;
+  let levels = 1; while (half * s0 * Math.pow(2, levels - 1) < WORLD.far + 400) levels++;
+  const pos = [], idx = [];
+  for (let k = 0; k < levels; k++) {
+    const base = pos.length / 3, sp = Math.pow(2, k), at = (i, j) => base + (j + half) * (M + 1) + (i + half);
+    for (let j = -half; j <= half; j++) for (let i = -half; i <= half; i++) pos.push(i, sp, j);
+    for (let j = -half; j < half; j++) for (let i = -half; i < half; i++) {
+      if (k > 0 && i >= -H && i < H && j >= -H && j < H) continue;
+      const a = at(i, j), b = at(i + 1, j), c = at(i, j + 1), d = at(i + 1, j + 1);
+      idx.push(a, c, b, b, c, d);
+    }
   }
   const geo = new T.BufferGeometry();
-  geo.setAttribute('position', new T.BufferAttribute(pos, 3));
-  geo.setAttribute('normal', new T.BufferAttribute(nor, 3));
-  geo.setIndex(new T.BufferAttribute(idx, 1));
-  geo.computeBoundingSphere();
+  geo.setAttribute('position', new T.BufferAttribute(new Float32Array(pos), 3));
+  geo.setIndex(new T.BufferAttribute(new Uint32Array(idx), 1));
+  // Toward its outer edge a ring's odd lattice points slide onto the even ones, which makes it the
+  // next ring's lattice exactly; that must be complete where the next ring's hole can begin.
+  const mEnd = 1 - 12.5 / M, grid = new T.Vector4(s0, half, mEnd - 0.26, mEnd);
 
   const mat = new T.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.95, metalness: 0.0 });
   mat.specularIntensity = 0.22;                     // a sward glints a little against the moon; it is not a mirror
   mat.envMapIntensity = 1.0;
   const U = LAND.uniforms;
   mat.onBeforeCompile = (sh) => {
-    Object.assign(sh.uniforms, { uNoise: SKY.uniforms ? SKY.uniforms.uNoise : { value: null }, uDetail: U.uDetail, uHmap: U.uHmap, uHM: U.uHM, uWaterLevel: U.uWaterLevel });
+    Object.assign(sh.uniforms, { uNoise: SKY.uniforms ? SKY.uniforms.uNoise : { value: null }, uDetail: U.uDetail, uWorld: U.uWorld, uWorldFar: U.uWorldFar, uWorldHalf: U.uWorldHalf, uWaterLevel: U.uWaterLevel, uCamXZ: U.uCamXZ, uGrid: { value: grid } });
     sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos; varying vec3 vWNormal;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz; vWNormal = normalize(mat3(modelMatrix) * objectNormal);');
+      .replace('#include <common>', `#include <common>\nvarying vec3 vWPos; uniform vec2 uCamXZ; uniform vec4 uGrid;\n${WORLD_TAP_GLSL}`)
+      .replace('#include <beginnormal_vertex>', 'vec3 objectNormal = vec3(0.0, 1.0, 0.0);')
+      .replace('#include <begin_vertex>', /* glsl */ `
+        float cS = uGrid.x * position.y;                                      // this ring's quad size
+        vec2 cO = floor(uCamXZ / (2.0 * cS) + 0.5) * (2.0 * cS);              // the ring's centre, on its own lattice
+        vec2 cP = cO + position.xz * cS;
+        float cD = max(abs(cP.x - uCamXZ.x), abs(cP.y - uCamXZ.y)) / (uGrid.y * cS);
+        cP -= fract(position.xz * 0.5) * 2.0 * cS * smoothstep(uGrid.z, uGrid.w, cD);
+        vec3 transformed = vec3(cP.x, worldTap(cP).r, cP.y);
+        vWPos = transformed;`);
     sh.fragmentShader = sh.fragmentShader
       .replace('#include <common>', `#include <common>
-        varying vec3 vWPos; varying vec3 vWNormal;
-        uniform sampler2D uNoise; uniform sampler2D uDetail; uniform sampler2D uHmap; uniform float uHM; uniform float uWaterLevel;
-        float landWet; float landDist;`)
+        varying vec3 vWPos;
+        uniform sampler2D uNoise; uniform sampler2D uDetail; uniform float uWaterLevel;
+        ${WORLD_TAP_GLSL}
+        ${SNOW_GLSL}
+        ${LAKE_GLSL}
+        float landWet; float landDist; vec3 landN; float landSnow;`)
       .replace('#include <map_fragment>', /* glsl */ `
         vec2 wp = vWPos.xz;
         landDist = length(vViewPosition);
@@ -1955,10 +3222,10 @@ function buildTerrain() {
         float n3 = texture2D(uNoise, wp * 0.083).r;
         vec4 det = texture2D(uDetail, wp * 0.42);
         vec4 det2 = texture2D(uDetail, wp * 0.061);
-        float slope = clamp(1.0 - vWNormal.y, 0.0, 1.0);
-        vec2 huv = (wp + uHM) / (2.0 * uHM);
-        float inMap = step(0.0, huv.x) * step(huv.x, 1.0) * step(0.0, huv.y) * step(huv.y, 1.0);
-        float cover = mix(0.75, texture2D(uHmap, huv).g, inMap);
+        vec4 wt = worldTap(wp);
+        landN = worldNormal(wt);
+        float slope = clamp(1.0 - landN.y, 0.0, 1.0);
+        float cover = wt.g;
         float heath = smoothstep(0.40, 0.66, n2 + (n1 - 0.5) * 0.5);
         vec3 grassC = vec3(${LP.grassBase.map((v, i) => ((v + LP.grassTip[i]) * 0.5).toFixed(4)).join(', ')});
         vec3 heathC = vec3(${LP.heathTint.map((v, i) => ((v + LP.grassBase[i]) * 0.5).toFixed(4)).join(', ')});
@@ -1974,26 +3241,37 @@ function buildTerrain() {
         float high = smoothstep(18.0, 70.0, vWPos.y + (n1 - 0.5) * 30.0);
         alb = mix(alb, vec3(${LP.rock.join(', ')}) * (0.4 + 0.5 * n2), high);
         // wet margin by the water
-        landWet = smoothstep(uWaterLevel + 0.38, uWaterLevel + 0.04, vWPos.y) * inMap;
+        // by the lake the sward is lusher, and open banks are shingle
+        float byLake = lakeNear(wp), above = vWPos.y - uWaterLevel;
+        alb = mix(alb, alb * vec3(0.78, 1.06, 0.80), byLake * (1.0 - bare));
+        float shingle = smoothstep(0.50, 0.64, texture2D(uNoise, wp * 0.013 + 0.61).r) * smoothstep(1.4, 0.3, above) * smoothstep(-0.25, 0.05, above) * byLake;
+        alb = mix(alb, vec3(0.105, 0.100, 0.095) * (0.5 + 1.0 * det.a), shingle);
+        landWet = smoothstep(uWaterLevel + 0.38, uWaterLevel + 0.04, vWPos.y);
         alb *= mix(1.0, 0.42, landWet);
+        // the storm's ground: frost creeping in over the grass up the pass, then snow
+        vec2 wr = vec2(wp.x * 0.7986 - wp.y * 0.6018, wp.x * 0.6018 + wp.y * 0.7986);                // a second lattice, turned, so the two never line up
+        float rime = 0.5 * texture2D(uNoise, wp * 0.137).b + 0.5 * texture2D(uNoise, wr * 0.083).g;
+        landSnow = smoothstep(0.22, 0.72, snowAt(wp) + (n2 - 0.5) * 0.45 + (rime - 0.45) * 0.55);
+        alb = mix(alb, vec3(0.43, 0.47, 0.56) * (0.88 + 0.24 * det2.b), landSnow);
         diffuseColor.rgb = alb;`)
-      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = mix(0.95, 0.3, landWet);')
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = mix(mix(0.95, 0.3, landWet), 0.6, landSnow);')
       .replace('#include <normal_fragment_maps>', /* glsl */ `#include <normal_fragment_maps>
         {
+          normal = normalize(mat3(viewMatrix) * landN);           // the ground's own normal, from the map: the same at any mesh density
           float fade = 1.0 - smoothstep(30.0, 150.0, landDist);
           vec2 d1 = (texture2D(uDetail, vWPos.xz * 0.42).rg - 0.5) * 1.5 * fade;
           vec2 d2 = (texture2D(uDetail, vWPos.xz * 0.061).rg - 0.5) * 1.1 * (1.0 - smoothstep(150.0, 600.0, landDist));
           vec2 d3 = (texture2D(uDetail, vWPos.xz * 0.0071).rg - 0.5) * 0.6;
-          vec2 dd = (d1 + d2 + d3) * (1.0 - 0.75 * landWet);
+          vec2 dd = (d1 + d2 + d3) * (1.0 - 0.75 * landWet) * (1.0 - 0.8 * landSnow);
           normal = normalize(normal + mat3(viewMatrix) * vec3(dd.x, 0.0, dd.y));
         }`);
   };
-  mat.customProgramCacheKey = () => 'violet-terrain-1';
+  mat.customProgramCacheKey = () => 'violet-terrain-4';
   const mesh = new T.Mesh(geo, mat);
   mesh.receiveShadow = true; mesh.castShadow = false; mesh.name = 'violet-terrain'; mesh.frustumCulled = false;
   G.scene.add(mesh);
   LAND.terrain = mesh;
-  LAND.terrainInfo = { lines: M, verts: M * M, tris: idx.length / 3 };
+  LAND.terrainInfo = { rings: levels, quadsAcross: M, verts: pos.length / 3, tris: idx.length / 3 };
 }
 
 // --------------------------------------------------------------- stones
@@ -2013,6 +3291,28 @@ function planStones(stock) {
     const ground = CTX.heightAt(x, z);
     if (ground < LP.waterLevel + 0.06) continue;
     list.push({ x, z, base: ground, height: h, rTop: girth * 0.72, rBot: girth * 1.05, perch: null, lean, seed: list.length + 1 });
+  }
+  // further afield: [x, z, height, girth, lean, perch heading or null]
+  const sd = Math.hypot(WORLD.snow.x, WORLD.snow.z), ax = WORLD.snow.x / sd, az = WORLD.snow.z / sd, far = [];
+  far.push([WORLD.isles[0][0] + 3, WORLD.isles[0][1] - 2, 2.5, 0.85, 0.05, 0.4]);                     // on the island
+  { // the near shore of the lake: walk from the stones toward the lake until the ground meets the water
+    const ll = Math.hypot(WORLD.lake.x, WORLD.lake.z), lx = WORLD.lake.x / ll, lz = WORLD.lake.z / ll;
+    let t = 260; while (t < ll && landHeight(lx * t, lz * t) > WORLD.water - 0.05) t += 2;       // the water's edge
+    while (t > 200 && landHeight(lx * t, lz * t) < WORLD.water + 0.6) t -= 1;                  // back up on to dry ground
+    LAND.shore = { x: lx * t, z: lz * t, dx: lx, dz: lz };
+    far.push([lx * t + 5, lz * t, 1.9, 0.75, -0.08, Math.atan2(lx, lz)]);
+  }
+  far.push([ax * 350 + az * 21, az * 350 - ax * 21, 6.4, 1.15, -0.07, Math.atan2(ax, az)]);         // the gate: two tall stones either side of the way up
+  far.push([ax * 352 - az * 21, az * 352 + ax * 21, 5.6, 1.05, 0.08, null]);
+  far.push([WORLD.snow.x - 30, WORLD.snow.z + 12, 2.3, 0.9, 0.1, Math.atan2(-ax, -az)]);              // in the basin, in the storm
+  for (const [x, z, h, girth, lean, heading] of far) {
+    const ground = landHeight(x, z);
+    let perch = null;
+    if (heading !== null) {
+      perch = { id: 'stone-' + world.perches.length, x, z, surface: ground + h, yaw: heading, radius: 6.5, position: new T.Vector3(x, ground + h, z) };
+      world.perches.push(perch);
+    }
+    list.push({ x, z, base: ground, height: h, rTop: girth * 0.72, rBot: girth * 1.05, perch, lean, seed: list.length + 1 });
   }
   LAND.stonePlan = list;
   LAND.stones = list.map((s) => ({ x: s.x, z: s.z, top: s.base + s.height, radius: Math.max(s.rTop, s.rBot) }));
@@ -2036,12 +3336,13 @@ function buildStones() {
           vWPos = (modelMatrix * vec4(transformed, 1.0)).xyz; vWNormal = normalize(mat3(modelMatrix) * objectNormal);
         #endif`);
     sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos; varying vec3 vWNormal; uniform sampler2D uDetail;\nvec3 rockBlend; vec4 rockTap(float sc) { return texture2D(uDetail, vWPos.zy * sc) * rockBlend.x + texture2D(uDetail, vWPos.xz * sc) * rockBlend.y + texture2D(uDetail, vWPos.xy * sc) * rockBlend.z; }')
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos; varying vec3 vWNormal; uniform sampler2D uDetail;\n' + SNOW_GLSL + '\nvec3 rockBlend; vec4 rockTap(float sc) { return texture2D(uDetail, vWPos.zy * sc) * rockBlend.x + texture2D(uDetail, vWPos.xz * sc) * rockBlend.y + texture2D(uDetail, vWPos.xy * sc) * rockBlend.z; }')
       .replace('#include <map_fragment>', /* glsl */ `
         vec3 wN = normalize(vWNormal);
         rockBlend = pow(abs(wN), vec3(4.0)); rockBlend /= (rockBlend.x + rockBlend.y + rockBlend.z);
         vec4 rk = rockTap(0.9); vec4 rk2 = rockTap(0.21);
-        diffuseColor.rgb *= 0.32 + 1.15 * rk.a * (0.45 + 0.8 * rk2.a);`)
+        diffuseColor.rgb *= 0.32 + 1.15 * rk.a * (0.45 + 0.8 * rk2.a);
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.43, 0.47, 0.56), snowAt(vWPos.xz) * smoothstep(0.25, 0.7, wN.y + (rk2.a - 0.5) * 0.3));`)
       .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = clamp(0.98 - 0.3 * rk.a, 0.5, 1.0);')
       .replace('#include <normal_fragment_maps>', /* glsl */ `#include <normal_fragment_maps>
         {
@@ -2056,7 +3357,7 @@ function buildStones() {
           normal = normalize(mix(normal, mat3(viewMatrix) * wn, 0.85));
         }`);
   };
-  mat.customProgramCacheKey = () => 'violet-stone-1';
+  mat.customProgramCacheKey = () => 'violet-stone-2';
   LAND.stoneMat = mat;
   const group = new T.Group(); group.name = 'violet-stones';
   for (const s of LAND.stonePlan) {
@@ -2160,7 +3461,7 @@ function buildRocks() {
     const a = rnd() * TAU, rr = Math.sqrt(rnd()) * 225, x = Math.cos(a) * rr, z = Math.sin(a) * rr;
     const drift = fbm2(x * 0.02 + 31, z * 0.02 + 17, 3, 163);
     if (rnd() > smooth(0.42, 0.66, drift) * 0.9 + 0.06) continue;
-    const ground = hmapAt(x, z);
+    const ground = landHeight(x, z);
     if (ground < LAND.waterLevel - 0.25) continue;
     if (LAND.stones.some((st) => Math.hypot(x - st.x, z - st.z) < st.radius + 0.6)) continue;
     const size = 0.14 + Math.pow(rnd(), 2.4) * 0.85;
@@ -2180,13 +3481,67 @@ function buildRocks() {
 }
 
 // --------------------------------------------------------------- water
+// If this device will not compile the land's shaders, the ring terrain has no shape at all: its vertex shader
+// is what lifts it. Then the land is built once on the processor instead. It is coarse and plainly lit, but it
+// lies where she collides, and the lake has water in it.
+function buildFallbackTerrain() {
+  const N = 240, half = 2000, geo = new T.PlaneGeometry(2 * half, 2 * half, N, N);
+  const pos = geo.attributes.position, col = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), z = -pos.getY(i), h = landHeight(x, z), s = smooth(0.25, 0.7, snowAt(x, z)), wet = smooth(WORLD.water + 0.4, WORLD.water - 0.2, h);
+    pos.setXYZ(i, x, h, z);
+    col[i * 3] = lerp(lerp(0.050, 0.43, s), 0.02, wet); col[i * 3 + 1] = lerp(lerp(0.058, 0.47, s), 0.022, wet); col[i * 3 + 2] = lerp(lerp(0.040, 0.56, s), 0.03, wet);
+  }
+  geo.setAttribute('color', new T.Float32BufferAttribute(col, 3));
+  geo.computeVertexNormals();
+  const land = new T.Mesh(geo, new T.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, metalness: 0 }));
+  land.receiveShadow = true; land.name = 'violet-terrain-plain';
+  const sheet = new T.PlaneGeometry(2 * half, 2 * half); sheet.rotateX(-Math.PI / 2);
+  const water = new T.Mesh(sheet, new T.MeshStandardMaterial({ color: new T.Color(0.012, 0.016, 0.03), roughness: 0.22, metalness: 0 }));
+  water.position.y = WORLD.water; water.name = 'violet-water-plain';
+  G.scene.add(land); G.scene.add(water);
+  LAND.plain = { land, water };
+}
+
+// A thin violet light over the first stone, seen only from far off. The moor is five times wider than
+// it was and the stones are small in the dark; this is how she finds her way back. It fades out as she
+// comes home, so the stones themselves look as they always did.
+function buildBeacon() {
+  const geo = new T.CylinderGeometry(1, 1, 1, 12, 1, true); geo.translate(0, 0.5, 0);
+  const uniforms = { uGlow: { value: 0 } };
+  const mat = new T.ShaderMaterial({
+    uniforms, transparent: true, depthWrite: false, blending: 2 /* additive */, side: 2, fog: false,
+    vertexShader: /* glsl */ `
+      varying vec3 vN; varying vec3 vV; varying float vH;
+      void main() {
+        vH = position.y;
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        vN = normalMatrix * normal; vV = -mv.xyz;
+        gl_Position = projectionMatrix * mv;
+      }`,
+    fragmentShader: /* glsl */ `
+      uniform float uGlow; varying vec3 vN; varying vec3 vV; varying float vH;
+      void main() {
+        float core = pow(abs(dot(normalize(vN), normalize(vV))), 3.0);                   // bright through its middle, nothing at its edges
+        float a = core * (1.0 - smoothstep(0.2, 1.0, vH)) * smoothstep(0.0, 0.03, vH) * uGlow;
+        gl_FragColor = vec4(vec3(0.42, 0.24, 0.95) * a, a);
+      }`,
+  });
+  const mesh = new T.Mesh(geo, mat), p = G.world.perches[0];
+  mesh.frustumCulled = false; mesh.visible = false; mesh.castShadow = false; mesh.receiveShadow = false; mesh.name = 'violet-beacon'; mesh.renderOrder = 5;
+  mesh.position.set(p.x, p.surface + 1.0, p.z);
+  G.scene.add(mesh);
+  LAND.beacon = { mesh, uniforms };
+}
+
 function buildWater() {
-  const HM = LAND.HM, geo = new T.PlaneGeometry(2 * HM, 2 * HM, 1, 1);
+  const geo = new T.PlaneGeometry(2 * WORLD.half, 2 * WORLD.half, 1, 1);
   geo.rotateX(-Math.PI / 2);
   const uniforms = Object.assign({
-    uLevel: { value: LAND.waterLevel }, uHmap: LAND.uniforms.uHmap, uHM: LAND.uniforms.uHM,
+    uLevel: { value: LAND.waterLevel }, uWorld: LAND.uniforms.uWorld, uWorldFar: LAND.uniforms.uWorldFar, uWorldHalf: LAND.uniforms.uWorldHalf,
     uMoonColor: { value: new T.Color(0.74, 0.82, 1.0) },
     uRings: { value: [new T.Vector4(0, 0, 99, 0), new T.Vector4(0, 0, 99, 0), new T.Vector4(0, 0, 99, 0), new T.Vector4(0, 0, 99, 0)] },
+    uReedFar: { value: UP.tier.reedRadius || 45 },
   }, SKY.uniforms);
   const mat = new T.ShaderMaterial({
     transparent: true, depthWrite: true, fog: false,
@@ -2197,11 +3552,13 @@ function buildWater() {
       void main() { vec4 w = modelMatrix * vec4(position, 1.0); vWPos = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
     fragmentShader: /* glsl */ `
       ${SKY_GLSL}
-      uniform float uLevel; uniform sampler2D uHmap; uniform float uHM; uniform vec3 uMoonColor; uniform vec4 uRings[4];
+      ${WORLD_TAP_GLSL}
+      ${LAKE_GLSL}
+      uniform float uLevel; uniform vec3 uMoonColor; uniform vec4 uRings[4]; uniform float uReedFar;
       varying vec3 vWPos;
       void main() {
         vec2 wp = vWPos.xz;
-        float depth = uLevel - texture2D(uHmap, (wp + uHM) / (2.0 * uHM)).r;
+        float depth = uLevel - worldTap(wp).r;
         if (depth <= 0.0) discard;
         float shore = smoothstep(0.0, 0.10, depth);
         vec3 V = normalize(cameraPosition - vWPos);
@@ -2238,10 +3595,16 @@ function buildWater() {
         vec3 col = mix(deep, sky * 0.62, F);
         // moon glitter
         col += uMoonColor * pow(max(dot(R, uMoonDir), 0.0), 1400.0) * 0.9 * (1.0 - cl.a);
+        // reed beds in the shallows, too far off for their stems to be drawn: a dull band that takes no reflection
+        float beds = smoothstep(0.46, 0.60, texture2D(uNoise, wp * 0.0105 + 0.21).r) * (1.0 - smoothstep(0.55, 0.85, depth)) * lakeNear(wp);
+        float reedFar = beds * smoothstep(uReedFar * 0.62, uReedFar, dist) * 0.9;
+        col = mix(col, vec3(0.030, 0.031, 0.019) * (1.0 + 1.6 * max(uMoonDir.y, 0.0)), reedFar);
         gl_FragColor = vec4(col, shore);
       }`,
   });
   mat.toneMapped = false;
+  // far off, depth cannot tell water from the shore it laps: let the water win there and the map's shoreline decide
+  mat.polygonOffset = true; mat.polygonOffsetFactor = -1; mat.polygonOffsetUnits = -2;
   const mesh = new T.Mesh(geo, mat);
   mesh.position.y = LAND.waterLevel; mesh.renderOrder = 1; mesh.frustumCulled = false; mesh.name = 'violet-water';
   G.scene.add(mesh);
@@ -2249,11 +3612,11 @@ function buildWater() {
 }
 
 // --------------------------------------------------------------- grass
-// One instanced blade, repeated in a square patch that wraps around the point
-// the camera is looking at, so the buffers never change; height comes from the
-// baked map.
-function buildGrass() {
-  const tier = UP.tier, count = tier.grass, R = tier.grassRadius, rnd = mulberry32(90210);
+// One instanced tuft, repeated in a square patch that wraps around the point
+// the camera is looking at, so the buffers never change; height and cover come
+// from the baked map.
+function buildGrass(reed) {
+  const tier = UP.tier, count = reed ? tier.reeds : tier.grass, R = reed ? tier.reedRadius : tier.grassRadius, rnd = mulberry32(reed ? 5150 : 90210);
   _landV = new T.Vector3();
   // one instance is a tuft of three blades; each blade is a few segments tapering to a point.
   // x = across (-0.5…0.5), y = along (0…1); aBlade says which of the three it is.
@@ -2280,38 +3643,51 @@ function buildGrass() {
   geo.setAttribute('aRand', new T.InstancedBufferAttribute(rand, 4));
   const U = LAND.uniforms;
   const uniforms = {
-    uCenter: { value: new T.Vector2() }, uR: { value: R }, uHmap: U.uHmap, uHM: U.uHM, uWaterLevel: U.uWaterLevel,
+    uCenter: { value: new T.Vector2() }, uR: { value: R }, uWorld: U.uWorld, uWorldFar: U.uWorldFar, uWorldHalf: U.uWorldHalf, uWaterLevel: U.uWaterLevel,
     uNoise: SKY.uniforms.uNoise, uTime: SKY.uniforms.uTime, uWind: U.uWind, uBird: U.uBird, uWash: U.uWash,
     uMoonDir: SKY.uniforms.uMoonDir, uMoonColor: { value: new T.Color(0.74, 0.82, 1.0).multiplyScalar(SKY.moonIntensity) },
     uSkyColor: { value: new T.Color(0.030, 0.038, 0.066) },
     uBaseCol: { value: new T.Color(...LP.grassBase) }, uTipCol: { value: new T.Color(...LP.grassTip) }, uHeathCol: { value: new T.Color(...LP.heathTint) },
   };
   const mat = new T.ShaderMaterial({
-    side: 2 /* DoubleSide */, fog: false, uniforms,
+    side: 2 /* DoubleSide */, fog: false, uniforms, defines: reed ? { REED: 1 } : {},
     vertexShader: /* glsl */ `
       attribute vec4 aBase; attribute vec4 aRand; attribute float aBlade;
-      uniform vec2 uCenter; uniform float uR; uniform sampler2D uHmap; uniform float uHM; uniform float uWaterLevel;
+      ${WORLD_TAP_GLSL}
+      ${LAKE_GLSL}
+      uniform vec2 uCenter; uniform float uR; uniform float uWaterLevel;
       uniform sampler2D uNoise; uniform float uTime; uniform vec2 uWind; uniform vec3 uBird; uniform float uWash;
       varying float vT; varying vec3 vN; varying vec3 vWPos; varying vec4 vRand; varying float vHeath; varying float vAcross;
       void main() {
         // wrap the patch around the centre
         vec2 rel = mod(aBase.xy - uCenter + uR, 2.0 * uR) - uR;
         vec2 wxz = uCenter + rel;
-        vec2 huv = (wxz + uHM) / (2.0 * uHM);
-        vec2 hm = texture2D(uHmap, huv).rg;
-        float inMap = step(0.002, huv.x) * step(huv.x, 0.998) * step(0.002, huv.y) * step(huv.y, 0.998);
-        float cover = hm.g * inMap;
+        vec4 hm = worldTap(wxz);
+        float cover = hm.g;
         float ground = hm.r;
         // blades thin and shorten where cover is low, and fade out at the edge of the patch
         float edge = 1.0 - smoothstep(0.72, 0.98, max(abs(rel.x), abs(rel.y)) / uR);
-        float keep = step(aRand.x, cover * 1.15) * edge;
-        float reed = smoothstep(uWaterLevel + 0.45, uWaterLevel + 0.06, ground);      // taller at the water's edge
+        #ifdef REED
+          // reed beds: in patches, in the lake's shallows and on its wet margin
+          float under = uWaterLevel - ground;
+          float beds = smoothstep(0.46, 0.60, texture2D(uNoise, wxz * 0.0105 + 0.21).r) * lakeNear(wxz);
+          float keep = step(aRand.x, beds * smoothstep(-0.30, -0.05, under) * (1.0 - smoothstep(0.55, 0.85, under)) * 1.25) * edge;
+          float reed = 0.0;
+        #else
+          float keep = step(aRand.x, cover * 1.15) * edge;
+          float reed = smoothstep(uWaterLevel + 0.45, uWaterLevel + 0.06, ground);      // taller at the water's edge
+        #endif
         float n = texture2D(uNoise, wxz * 0.021).g;
         vHeath = smoothstep(0.40, 0.66, n + (texture2D(uNoise, wxz * 0.0037).r - 0.5) * 0.5);
         // the three blades of the tuft differ in height, heading and lean
         float hk = fract(aRand.w * 7.31 + aBlade * 0.37);
-        float h = (0.13 + 0.20 * aBase.w) * (0.6 + 0.7 * cover) * (1.0 + 1.7 * reed) * (1.0 - 0.3 * vHeath) * mix(1.0, 0.62, aBlade * 0.5) * (0.8 + 0.4 * hk) * keep;
-        float w = (0.009 + 0.011 * aRand.y) * (1.0 + 0.9 * reed) * keep;
+        #ifdef REED
+          float h = (1.35 + 0.95 * aBase.w) * (0.75 + 0.5 * hk) * keep;                // man-high and over
+          float w = (0.016 + 0.012 * aRand.y) * keep;
+        #else
+          float h = (0.13 + 0.20 * aBase.w) * (0.6 + 0.7 * cover) * (1.0 + 1.7 * reed) * (1.0 - 0.3 * vHeath) * mix(1.0, 0.62, aBlade * 0.5) * (0.8 + 0.4 * hk) * keep;
+          float w = (0.009 + 0.011 * aRand.y) * (1.0 + 0.9 * reed) * keep;
+        #endif
         // wind: slow gusts drifting across the moor, plus each blade's own flutter
         float gust = texture2D(uNoise, wxz * 0.013 - uWind * uTime * 0.035).r;
         float sway = sin(uTime * (1.3 + aRand.z) + aRand.w * 6.283 + dot(wxz, uWind) * 0.6);
@@ -2323,13 +3699,23 @@ function buildGrass() {
         // natural lean
         float yaw = aBase.z + aBlade * 2.094 + hk * 1.3; vec2 face = vec2(cos(yaw), sin(yaw));
         bend += face * (0.12 + 0.34 * hk);
-        wxz += face * 0.03 * aBlade;
+        #ifdef REED
+          bend *= 0.3;                                   // stiff stems: they nod, they do not lie over
+          wxz += face * 0.16 * aBlade;
+        #else
+          wxz += face * 0.03 * aBlade;
+        #endif
         float t = position.y; vT = t; vAcross = position.x;
         float curve = t * t;
         vec2 side = vec2(-face.y, face.x);
         vec3 p = vec3(wxz.x, ground - 0.015, wxz.y);
         float bl = length(bend);
-        p.xz += bend * curve * h + side * position.x * w * (1.0 - t * 0.85);
+        #ifdef REED
+          float prof = mix(1.0 - 0.4 * t, 3.4 * (1.0 - smoothstep(0.8, 1.0, t)), smoothstep(0.6, 0.76, t));      // a thin stem, then the seed head
+        #else
+          float prof = 1.0 - t * 0.85;
+        #endif
+        p.xz += bend * curve * h + side * position.x * w * prof;
         p.y += h * t * (1.0 - 0.28 * min(bl * bl, 1.4) * t);
         vWPos = p; vRand = aRand;
         // normal: the blade's face, tipped by its bend
@@ -2344,7 +3730,11 @@ function buildGrass() {
         vec3 V = normalize(cameraPosition - vWPos);
         vec3 N = normalize(vN); if (dot(N, V) < 0.0) N = -N;
         N = normalize(N * 0.45 + vec3(0.0, 1.0, 0.0));                  // a sward is lit like the ground it covers
-        vec3 alb = mix(uBaseCol, mix(uTipCol, uHeathCol, vHeath * 0.7), smoothstep(0.0, 0.9, vT));
+        #ifdef REED
+          vec3 alb = mix(mix(vec3(0.060, 0.070, 0.036), vec3(0.150, 0.132, 0.078), smoothstep(0.0, 0.6, vT)), vec3(0.105, 0.078, 0.066), smoothstep(0.66, 0.78, vT));
+        #else
+          vec3 alb = mix(uBaseCol, mix(uTipCol, uHeathCol, vHeath * 0.7), smoothstep(0.0, 0.9, vT));
+        #endif
         alb *= 1.0 + 0.45 * vRand.z;
         float ao = mix(0.6, 1.0, smoothstep(0.0, 0.5, vT));
         float diff = clamp(dot(N, uMoonDir), 0.0, 1.0);
@@ -2356,9 +3746,333 @@ function buildGrass() {
   });
   mat.toneMapped = false;
   const mesh = new T.InstancedMesh(geo, mat, count);
-  mesh.frustumCulled = false; mesh.castShadow = false; mesh.receiveShadow = false; mesh.name = 'violet-grass';
+  mesh.frustumCulled = false; mesh.castShadow = false; mesh.receiveShadow = false; mesh.name = reed ? 'violet-reeds' : 'violet-grass';
   G.scene.add(mesh);
-  LAND.grass = { mesh, mat, uniforms, radius: R, count };
+  if (reed) LAND.reeds = { mesh, mat, uniforms, radius: R, count }; else LAND.grass = { mesh, mat, uniforms, radius: R, count };
+}
+
+// ============================================================================
+// 62 snow — the storm in the high basin.
+//
+// North-east of the stones a pass climbs between two shoulders to a bowl under
+// the mountains, and a storm sits in that bowl. Nothing switches on at a line.
+// One field, snowAt(x, z), runs from 0 on the moor to 1 in the basin, and every
+// part of the storm reads it: frost and then snow on the ground (60 land), the
+// bank of cloud that closes the view (70 post), the falling snow, the wind she
+// has to fly against, the light, and the sound. Flying up the pass she meets a
+// few flakes at the gate stones and is in a white-out by the top.
+//
+// The falling snow is a box of flakes that travels with the camera; each flake
+// is a small solid streak drawn along its own motion, so the air pass fogs it
+// by its own distance and near flakes stay bright while far ones are lost.
+// The pines are instanced by ground cell, so cells behind her cost nothing.
+// ============================================================================
+
+const STORM = {
+  ready: false,
+  at: 0,                // how deep in the storm she is: 0 on the moor … 1 in the basin
+  cam: 0,               // the same, for the camera
+  gust: 0.4,            // how hard it is blowing right now, 0 … 1
+  wind: null,           // the wind in the storm's heart, m/s
+  drift: null,          // how far the snow has been carried (wrapped to the flake box)
+  flakes: null, cells: [], grid: null, treeCount: 0, lights: null, uniforms: null,
+  P: {
+    density: 0.021,     // how fast the view closes in the heart of it, per metre
+    top: 185, soft: 45, // the bank's height above sea level, and how soft its top is
+    wind: [5, 17],      // lull … gust, m/s
+    carry: 0.2,         // how much of the wind she is carried by
+    rock: 0.34,         // how far a gust rolls her, rad
+    box: 13,            // half the side of the box of flakes, m
+    exposure: 0.011,    // how long a flake's streak is, in seconds of its motion
+    fall: 1.3,          // m/s
+    treeCell: 160, treeSee: 470,
+  },
+};
+
+function setupSnow() {
+  const g = G, tier = UP.tier;
+  STORM.wind = new T.Vector3(); STORM.drift = new T.Vector3(); _snV = new T.Vector3(); _snPrev = new T.Vector3(); _snVel = new T.Vector3();
+  STORM.uniforms = {
+    uStorm: { value: new T.Vector4(STORM.P.density, STORM.P.top, STORM.P.soft, 0.4) },
+    uStormScroll: { value: new T.Vector3() },        // xy: how far the billows have blown; z: how deep in the storm the camera is
+  };
+  // what the lights are on the moor, so the storm can dim them and give them back
+  const hemi = []; g.scene.traverse((o) => { if (o.isHemisphereLight) hemi.push(o); });
+  STORM.lights = { moon: g.world.moon.intensity, rim: g.world.rim.intensity, hemi: hemi.map((o) => ({ o, i: o.intensity })), env: g.scene.environmentIntensity === undefined ? 1 : g.scene.environmentIntensity };
+
+  if (tier.flakes > 0) stage('snow.flakes', buildFlakes);
+  if (tier.trees > 0) stage('snow.pines', buildPines);
+
+  // the pines stand in her way like everything else
+  const baseHeight = g.world.height;
+  g.world.height = function (x, z) {
+    let h = baseHeight.call(this, x, z);
+    const grid = STORM.grid;
+    if (!grid) return h;
+    const cell = grid.get((Math.floor(x / 8) + 4096) * 8192 + Math.floor(z / 8) + 4096);
+    if (cell) for (const t of cell) { const d = Math.hypot(x - t.x, z - t.z); if (d < t.r) h = Math.max(h, t.y + t.h * (1 - d / t.r) + 0.7); }
+    return h;
+  };
+  STORM.ready = true;
+}
+
+let _snV = null, _snPrev = null, _snVel = null;
+function updateSnow(dt) {
+  if (!STORM.ready) return;
+  const g = G, f = g.flight, cam = g.camera, P = STORM.P, now = UP.clock;
+  STORM.at = damp(STORM.at, snowAt(f.position.x, f.position.z), 2.2, dt);
+  STORM.cam = damp(STORM.cam, snowAt(cam.position.x, cam.position.z), 2.2, dt);
+  const s = STORM.cam;
+
+  // the wind: a slow swell with quick flaws in it, pouring out of the basin and swinging as it comes
+  STORM.gust = clamp01(0.1 + 0.8 * vnoise2(now * 0.11, 4.4, 61) + 0.5 * (vnoise2(now * 0.53, 9.1, 67) - 0.5));
+  const sd = Math.hypot(WORLD.snow.x, WORLD.snow.z), ang = Math.atan2(-WORLD.snow.x / sd, -WORLD.snow.z / sd) + (vnoise2(now * 0.07, 1.3, 71) - 0.5) * 1.3;
+  const speed = lerp(P.wind[0], P.wind[1], STORM.gust);
+  STORM.wind.set(Math.sin(ang) * speed, 0, Math.cos(ang) * speed);
+
+  const u = STORM.uniforms;
+  u.uStorm.value.set(P.density * (0.8 + 0.5 * STORM.gust), P.top, P.soft, STORM.gust);
+  u.uStormScroll.value.x += STORM.wind.x * dt * 0.00035; u.uStormScroll.value.y += STORM.wind.z * dt * 0.00035; u.uStormScroll.value.z = s;
+
+  // under the cloud the moon is only a brightness in the snow: less key light, more of it from everywhere
+  const L = STORM.lights;
+  g.world.moon.intensity = L.moon * (1 - 0.74 * s);
+  g.world.rim.intensity = L.rim * (1 - 0.7 * s);
+  for (const h of L.hemi) h.o.intensity = h.i * (1 + 2.6 * s);
+  g.scene.environmentIntensity = L.env * (1 - 0.3 * s);
+
+  // falling snow
+  const fl = STORM.flakes;
+  if (fl) {
+    const amount = UP.graphicsFallback ? 0 : clamp01(Math.pow(s, 0.5) * 1.05);
+    fl.mesh.visible = amount > 0.004;
+    if (dt > 1e-5) { _snVel.copy(cam.position).sub(_snPrev).multiplyScalar(1 / dt); if (_snVel.lengthSq() > 3600) _snVel.set(0, 0, 0); }   // a cut, not a flight
+    _snPrev.copy(cam.position);
+    const k = 0.2 + 0.8 * s, box2 = P.box * 2;                                         // in the flurries below the storm the air is nearly still
+    STORM.drift.x = (STORM.drift.x + STORM.wind.x * k * dt) % box2; STORM.drift.z = (STORM.drift.z + STORM.wind.z * k * dt) % box2;
+    STORM.drift.y = (STORM.drift.y - P.fall * dt) % box2;
+    if (fl.mesh.visible) {
+      const fu = fl.uniforms;
+      cam.getWorldDirection(_snV);
+      fu.uCenter.value.copy(cam.position).addScaledVector(_snV, P.box * 0.72);
+      fu.uDrift.value.copy(STORM.drift);
+      fu.uVel.value.set(STORM.wind.x * k - _snVel.x, -P.fall - _snVel.y, STORM.wind.z * k - _snVel.z);
+      fu.uAmount.value = amount; fu.uAspect.value = cam.aspect;
+      fu.uGlow.value = 1 - 0.45 * s;
+    }
+  }
+  // pines: only the cells she can see into
+  if (STORM.cells.length) {
+    const sway = STORM.treeUniforms;
+    sway.uSway.value.set(STORM.wind.x, STORM.wind.z, 0.25 + 0.75 * STORM.gust);
+    for (const c of STORM.cells) { const on = !UP.graphicsFallback && Math.hypot(cam.position.x - c.x, cam.position.z - c.z) < P.treeSee + c.r; for (const m of c.meshes) m.visible = on; }
+  }
+}
+
+// What the storm does to her flight (called from flyUpdate with her state in hand).
+// Returns the roll a gust asks for; moves her with the wind and nudges her heading.
+function stormFlight(f, dt, now) {
+  const s = STORM.at;
+  if (!STORM.ready || s < 0.004) return 0;
+  const P = STORM.P, w = STORM.wind, gust = STORM.gust;
+  f.position.x += w.x * P.carry * s * dt; f.position.z += w.z * P.carry * s * dt;
+  f.yaw += (vnoise2(now * 0.83, 8.2, 89) - 0.5) * 0.7 * s * (0.3 + 0.7 * gust) * dt;
+  return ((vnoise2(now * 1.9, 5.5, 83) - 0.5) * 2 * P.rock + (vnoise2(now * 0.6, 2.5, 85) - 0.5) * P.rock) * s * (0.35 + 0.65 * gust);
+}
+
+// ---------------------------------------------------------------- falling snow
+function buildFlakes() {
+  const tier = UP.tier, n = tier.flakes, rnd = mulberry32(31337), P = STORM.P;
+  const geo = new T.BufferGeometry();
+  geo.setAttribute('position', new T.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
+  geo.setIndex([0, 1, 2, 0, 2, 3]);
+  const seed = new Float32Array(n * 3), rand = new Float32Array(n * 4);
+  for (let i = 0; i < n; i++) {
+    seed[i * 3] = rnd(); seed[i * 3 + 1] = rnd(); seed[i * 3 + 2] = rnd();
+    rand[i * 4] = (i + 0.5) / n;            // the order they come in as the snow thickens
+    rand[i * 4 + 1] = rnd(); rand[i * 4 + 2] = rnd(); rand[i * 4 + 3] = rnd();
+  }
+  geo.setAttribute('aSeed', new T.InstancedBufferAttribute(seed, 3));
+  geo.setAttribute('aRand', new T.InstancedBufferAttribute(rand, 4));
+  const uniforms = {
+    uCenter: { value: new T.Vector3() }, uDrift: { value: new T.Vector3() }, uVel: { value: new T.Vector3() },
+    uBox: { value: P.box }, uAmount: { value: 0 }, uAspect: { value: 1 }, uExposure: { value: P.exposure }, uGlow: { value: 1 },
+    uTime: SKY.uniforms.uTime, uColor: { value: new T.Color(0.30, 0.34, 0.44) },
+  };
+  const mat = new T.ShaderMaterial({
+    uniforms, fog: false, side: 2, alphaToCoverage: true,
+    vertexShader: /* glsl */ `
+      attribute vec3 aSeed; attribute vec4 aRand;
+      uniform vec3 uCenter; uniform vec3 uDrift; uniform vec3 uVel;
+      uniform float uBox; uniform float uAmount; uniform float uAspect; uniform float uExposure; uniform float uTime;
+      varying vec2 vUv; varying float vDim;
+      void main() {
+        float box2 = uBox * 2.0;
+        vec3 p = aSeed * box2 + uDrift;
+        p.y -= mod(aRand.w * 0.9 * uTime, box2);                                       // some fall faster than others
+        float ph = aRand.z * 43.0, wob = 0.25 + 0.3 * aRand.y;
+        p.x += sin(uTime * (0.9 + aRand.z) + ph) * wob; p.z += cos(uTime * (0.7 + aRand.y) + ph * 1.7) * wob;   // each one wanders a little
+        p = mod(p - uCenter + uBox, box2) - uBox;                                      // wrapped into the box round the camera
+        float edge = 1.0 - smoothstep(0.72, 1.0, length(p) / uBox);
+        float keep = step(aRand.x, uAmount) * edge;
+        vec3 wp = p + uCenter;
+        vec3 vel = uVel + vec3(cos(uTime * (0.9 + aRand.z) + ph), -aRand.w * 0.9, -sin(uTime * (0.7 + aRand.y) + ph * 1.7)) * wob;
+        float size = (0.008 + 0.013 * aRand.y * aRand.y) * keep;
+        // the flake is drawn from where it was a moment ago to where it is
+        vec4 a = viewMatrix * vec4(wp, 1.0), b = viewMatrix * vec4(wp - vel * uExposure, 1.0);
+        vec4 ca = projectionMatrix * a, cb = projectionMatrix * b;
+        float ok = step(0.08, ca.w) * step(0.08, cb.w) * smoothstep(0.9, 2.8, -a.z);        // none in her face, none against the lens
+        vec2 asp = vec2(uAspect, 1.0);
+        vec2 d = (cb.xy / max(cb.w, 0.08) - ca.xy / max(ca.w, 0.08)) * asp;
+        float len = length(d);
+        vec2 dir = len > 1e-5 ? d / len : vec2(0.0, 1.0);
+        vec4 c = position.y > 0.0 ? cb : ca;
+        float r = size * projectionMatrix[1][1] * ok;                                  // radius, in clip units before the divide
+        c.xy += (vec2(-dir.y, dir.x) * position.x + dir * position.y) * r / asp;
+        gl_Position = c;
+        vUv = position.xy;
+        vDim = sqrt(clamp(2.0 * size * projectionMatrix[1][1] / max(len * ca.w + 2.0 * size * projectionMatrix[1][1], 1e-5), 0.0, 1.0));   // a long streak is a fainter one
+      }`,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor; uniform float uGlow;
+      varying vec2 vUv; varying float vDim;
+      void main() {
+        float a = 1.0 - smoothstep(0.45, 1.0, dot(vUv, vUv));          // soft-edged where the frame is multisampled, hard where it is not
+        if (a < 0.03) discard;
+        gl_FragColor = vec4(uColor * uGlow * (0.45 + 0.55 * vDim), a);
+      }`,
+  });
+  const mesh = new T.InstancedMesh(geo, mat, n);          // (the bundle carries no InstancedBufferGeometry; the instance matrices go unused)
+  mesh.frustumCulled = false; mesh.castShadow = false; mesh.receiveShadow = false; mesh.visible = false; mesh.name = 'violet-snow';
+  G.scene.add(mesh);
+  STORM.flakes = { mesh, mat, uniforms, count: n };
+}
+
+// ---------------------------------------------------------------- pines
+// One pine, a metre tall: a thin trunk and tiers of boughs that droop under their snow.
+function pineGeometry(seedN, tiers, girth) {
+  const rnd = mulberry32(seedN), pos = [], col = [], idx = [], SEG = 8;
+  const SNOWC = [0.44, 0.48, 0.57], GREEN = [0.020, 0.036, 0.027], UNDER = [0.007, 0.012, 0.010], BARK = [0.040, 0.032, 0.027];
+  const v = (x, y, z, c, k = 1) => { pos.push(x, y, z); col.push(c[0] * k, c[1] * k, c[2] * k); return pos.length / 3 - 1; };
+  const mixc = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+  // trunk
+  const tb = [], tt = [];
+  for (let i = 0; i < 5; i++) { const a = (i / 5) * TAU; tb.push(v(Math.cos(a) * 0.026, -0.03, Math.sin(a) * 0.026, BARK)); tt.push(v(Math.cos(a) * 0.008, 0.9, Math.sin(a) * 0.008, BARK)); }
+  for (let i = 0; i < 5; i++) { const j = (i + 1) % 5; idx.push(tb[i], tt[i], tb[j], tb[j], tt[i], tt[j]); }
+  // tiers, from the lowest up
+  for (let k = 0; k < tiers; k++) {
+    const u = k / tiers, y0 = 0.13 + 0.80 * u, hgt = (0.87 / tiers) * 1.75;
+    const rad = girth * Math.pow(1 - u, 0.8) * (0.86 + 0.28 * rnd()) + 0.012, twist = rnd() * TAU, droop = hgt * (0.20 + 0.25 * rnd());
+    const apexY = Math.min(y0 + hgt, 1.0), a0 = [], a1 = [], a2 = [], b2 = [];
+    for (let i = 0; i < SEG; i++) {
+      const a = twist + (i / SEG) * TAU, long = i % 2 === 0, rr = rad * (long ? 1.0 : 0.72) * (0.88 + 0.24 * rnd());
+      const cx = Math.cos(a), cz = Math.sin(a), laden = long ? 0.75 + 0.25 * rnd() : 0.25 * rnd();       // the long boughs carry snow to their tips
+      a0.push(v(cx * rad * 0.07, apexY, cz * rad * 0.07, SNOWC));
+      a1.push(v(cx * rr * 0.58, y0 + hgt * 0.36, cz * rr * 0.58, SNOWC, 0.92 + 0.12 * rnd()));
+      const tipY = y0 - (long ? droop : droop * 0.4);
+      a2.push(v(cx * rr, tipY, cz * rr, mixc(GREEN, SNOWC, laden)));
+      b2.push(v(cx * rr, tipY, cz * rr, UNDER));
+    }
+    const under = v(0, y0 + hgt * 0.16, 0, UNDER);
+    for (let i = 0; i < SEG; i++) {
+      const j = (i + 1) % SEG;
+      idx.push(a0[i], a0[j], a1[i], a1[i], a0[j], a1[j]);
+      idx.push(a1[i], a1[j], a2[i], a2[i], a1[j], a2[j]);
+      idx.push(b2[i], b2[j], under);
+    }
+  }
+  const geo = new T.BufferGeometry();
+  geo.setAttribute('position', new T.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('color', new T.Float32BufferAttribute(col, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function buildPines() {
+  const g = G, tier = UP.tier, P = STORM.P, rnd = mulberry32(4242), W = WORLD;
+  const sd = Math.hypot(W.snow.x, W.snow.z), ax = W.snow.x / sd, az = W.snow.z / sd, R = W.snow.r;
+  // ---- where they stand: groves in the basin, and stragglers down both sides of the pass
+  const list = [], near = new Map(), key = (x, z) => (Math.floor(x / 8) + 4096) * 8192 + Math.floor(z / 8) + 4096;
+  let tries = 0;
+  while (list.length < tier.trees && tries++ < tier.trees * 80) {
+    let x, z;
+    if (rnd() < 0.74) { const a = rnd() * TAU, rr = Math.sqrt(rnd()) * R * 1.0; x = W.snow.x + Math.cos(a) * rr; z = W.snow.z + Math.sin(a) * rr; }
+    else { const al = lerp(372, 650, rnd()), ac = (rnd() < 0.5 ? -1 : 1) * lerp(17, 125, Math.pow(rnd(), 0.8)); x = ax * al + az * ac; z = az * al - ax * ac; }
+    const s = snowAt(x, z);
+    if (s < 0.1) continue;
+    if (fbm2(x / 75 + 1.7, z / 75 + 4.2, 3, 201) < 0.43 + 0.16 * (1 - s)) continue;                        // groves, with open snow between
+    const along = x * ax + z * az, across = Math.abs(x * az - z * ax);
+    if (across < 15 && along < 660) continue;                                                // the way up stays open
+    const y = landHeight(x, z);
+    if (Math.hypot(landHeight(x + 2, z) - landHeight(x - 2, z), landHeight(x, z + 2) - landHeight(x, z - 2)) / 4 > 0.42) continue;   // not on the steeps
+    let clear = true;
+    for (const st of LAND.stones) if (Math.hypot(x - st.x, z - st.z) < 9) { clear = false; break; }
+    if (!clear) continue;
+    const cx = Math.floor(x / 8), cz = Math.floor(z / 8);
+    for (let i = -1; i <= 1 && clear; i++) for (let j = -1; j <= 1 && clear; j++) { const c = near.get((cx + i + 4096) * 8192 + cz + j + 4096); if (c) for (const t of c) if (Math.hypot(x - t.x, z - t.z) < 3.6) { clear = false; break; } }
+    if (!clear) continue;
+    const h = lerp(5.5, 12.5, Math.pow(rnd(), 1.4)) * (0.75 + 0.25 * s), kind = rnd() < 0.6 ? 0 : 1;
+    const w = h * (0.9 + 0.3 * rnd());
+    const t = { x, z, y, h, w, r: w * (kind ? 0.30 : 0.23), yaw: rnd() * TAU, lean: (rnd() - 0.5) * 0.09, kind };
+    list.push(t);
+    const k = key(x, z); if (!near.has(k)) near.set(k, []); near.get(k).push(t);
+  }
+  // ---- what she can fly into: every 8 m square knows the pines that reach into it
+  const grid = new Map();
+  for (const t of list) for (let i = Math.floor((t.x - t.r) / 8); i <= Math.floor((t.x + t.r) / 8); i++) for (let j = Math.floor((t.z - t.r) / 8); j <= Math.floor((t.z + t.r) / 8); j++) {
+    const k = (i + 4096) * 8192 + j + 4096; if (!grid.has(k)) grid.set(k, []); grid.get(k).push(t);
+  }
+  STORM.grid = grid; STORM.treeCount = list.length; STORM.treeList = list;
+
+  // ---- two shapes, one material
+  const geos = [pineGeometry(11, tier.name === 'low' ? 5 : 6, 0.23), pineGeometry(23, tier.name === 'low' ? 4 : 5, 0.30)];
+  const sway = STORM.treeUniforms = { uSway: { value: new T.Vector3(0, 0, 0.5) }, uTime: SKY.uniforms.uTime };
+  const mat = new T.MeshStandardMaterial({ vertexColors: true, roughness: 0.86, metalness: 0 });
+  mat.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, sway);
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nuniform vec3 uSway; uniform float uTime;')
+      .replace('#include <begin_vertex>', /* glsl */ `#include <begin_vertex>
+        #ifdef USE_INSTANCING
+          // the wind leans the whole tree and shivers the bough tips
+          vec3 swRoot = instanceMatrix[3].xyz;
+          float swPh = swRoot.x * 0.37 + swRoot.z * 0.23;
+          float swLean = (0.012 + 0.03 * uSway.z) * (0.75 + 0.25 * sin(uTime * 1.3 + swPh)) * transformed.y * transformed.y;
+          float swTip = 0.012 * uSway.z * sin(uTime * 5.3 + swPh * 3.0 + transformed.y * 21.0) * length(transformed.xz) * 4.0;
+          vec2 swDir = normalize(uSway.xy + vec2(1e-4, 0.0));
+          vec3 swLocal = transpose(mat3(instanceMatrix)) * vec3(swDir.x, 0.0, swDir.y);        // the wind, as the tree sees it
+          transformed.xz += normalize(swLocal.xz + vec2(1e-4)) * (swLean + swTip) / max(length(instanceMatrix[0].xyz), 0.01) * length(instanceMatrix[1].xyz);
+        #endif`);
+  };
+  mat.customProgramCacheKey = () => 'violet-pine-1';
+  STORM.treeMat = mat;
+
+  // ---- one pair of instanced meshes per ground cell
+  const cells = new Map(), C = P.treeCell;
+  for (const t of list) { const k = Math.floor(t.x / C) + ',' + Math.floor(t.z / C); if (!cells.has(k)) cells.set(k, []); cells.get(k).push(t); }
+  const m4 = new T.Matrix4(), q = new T.Quaternion(), e = new T.Euler(), sc = new T.Vector3(), p = new T.Vector3();
+  for (const trees of cells.values()) {
+    const cell = { x: 0, z: 0, r: 0, meshes: [] };
+    for (const t of trees) { cell.x += t.x / trees.length; cell.z += t.z / trees.length; }
+    for (const t of trees) cell.r = Math.max(cell.r, Math.hypot(t.x - cell.x, t.z - cell.z) + 6);
+    for (let kind = 0; kind < 2; kind++) {
+      const mine = trees.filter((t) => t.kind === kind);
+      if (!mine.length) continue;
+      const mesh = new T.InstancedMesh(geos[kind], mat, mine.length);
+      mine.forEach((t, i) => {
+        e.set(t.lean, t.yaw, t.lean * 0.6, 'YXZ'); q.setFromEuler(e);
+        m4.compose(p.set(t.x, t.y - 0.15, t.z), q, sc.set(t.w, t.h, t.w));
+        mesh.setMatrixAt(i, m4);
+      });
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.computeBoundingSphere();
+      mesh.castShadow = tier.name !== 'low'; mesh.receiveShadow = true; mesh.visible = false; mesh.name = 'violet-pines';
+      g.scene.add(mesh);
+      cell.meshes.push(mesh);
+    }
+    STORM.cells.push(cell);
+  }
 }
 
 // ============================================================================
@@ -2408,17 +4122,19 @@ function setupPost() {
   // ---- air: haze + ground mist, and the circle of confusion for the focus pass
   const air = new T.ShaderMaterial({
     depthTest: false, depthWrite: false,
-    defines: { SKY_OCTAVES: 3 },
+    defines: { SKY_OCTAVES: 3, STORM_STEPS: UP.tier.stormSteps },
     uniforms: Object.assign({
       tScene: { value: sceneRT.texture }, tDepth: { value: depthTex },
       uInvProj: { value: new T.Matrix4() }, uCamWorld: { value: new T.Matrix4() }, uCamPos: { value: new T.Vector3() },
       uNear: { value: 0.1 }, uFar: { value: 1000 }, uHaze: { value: P.haze },
       uMist: { value: new T.Vector4(P.mistDensity, P.mistBase, P.mistHeight, 0) },
       uDof: { value: new T.Vector2(4, 0) },
-    }, SKY.uniforms),
+    }, SKY.uniforms, STORM.uniforms),
     vertexShader: vs,
     fragmentShader: /* glsl */ `
       ${SKY_GLSL}
+      ${SNOW_GLSL}
+      uniform vec4 uStorm; uniform vec3 uStormScroll;      // density per metre, top, softness of the top, gust; billow scroll (xy), how deep in it the camera is (z)
       uniform sampler2D tScene; uniform sampler2D tDepth;
       uniform mat4 uInvProj; uniform mat4 uCamWorld; uniform vec3 uCamPos;
       uniform float uNear; uniform float uFar; uniform float uHaze; uniform vec4 uMist; uniform vec2 uDof;
@@ -2452,6 +4168,49 @@ function setupPost() {
         float toMoon = max(dot(wd, uMoonDir), 0.0);
         vec3 mistCol = vec3(0.042, 0.051, 0.082) + vec3(0.11, 0.125, 0.19) * pow(toMoon, 5.0) + vec3(0.022, 0.026, 0.04) * pow(toMoon, 1.5);
         col = mix(col, mistCol, mist);
+
+        // the storm: a bank of cloud and blown snow standing in the high basin. Walk the part of this ray
+        // that lies inside it, in short steps near the eye and long ones far off.
+        {
+          vec2 sc = uCamPos.xz - SNOWF_C;
+          float cylR = SNOWF_R * 1.95, qa = dot(wd.xz, wd.xz), qb = dot(sc, wd.xz), qc = dot(sc, sc) - cylR * cylR;
+          float t0 = 0.0, t1 = -1.0;
+          if (qa > 1e-6) { float disc = qb * qb - qa * qc; if (disc > 0.0) { float sq = sqrt(disc); t0 = (-qb - sq) / qa; t1 = (-qb + sq) / qa; } }
+          else if (qc < 0.0) t1 = 1.0e5;
+          float lid = uStorm.y + 50.0;
+          if (wd.y > 1e-4) t1 = min(t1, (lid - uCamPos.y) / wd.y); else if (wd.y < -1e-4) t0 = max(t0, (lid - uCamPos.y) / wd.y);
+          t0 = max(t0, 0.0); t1 = min(t1, dist);
+          if (t1 > t0) {
+            // sample near the middle of each step: the steps slide smoothly from pixel to pixel, so a little
+            // jitter is enough to hide them and not enough to show as grain on the snow
+            float jit = 0.5 + 0.1 * (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5);
+            float span = t1 - t0, trans = 1.0; vec3 acc = vec3(0.0);
+            float toMoonS = max(dot(wd, uMoonDir), 0.0);
+            float front = smoothstep(-0.3, 0.5, -dot(wd, uMoonDir)) * (1.0 - 0.9 * uStormScroll.z);      // from outside, with the moon behind us, we see its lit face
+            vec3 deepCol = vec3(0.052, 0.061, 0.090), litCol = vec3(0.165, 0.190, 0.265) + vec3(0.10, 0.11, 0.14) * pow(toMoonS, 3.0);
+            for (int i = 0; i < STORM_STEPS; i++) {
+              float u0 = float(i) / float(STORM_STEPS), u1 = float(i + 1) / float(STORM_STEPS);
+              float ta = t0 + span * u0 * u0, tb = t0 + span * u1 * u1;
+              vec3 p = uCamPos + wd * mix(ta, tb, jit);
+              float stepLen = tb - ta;                                                                   // long steps read the billows blurred to their own length
+              vec4 nz = textureLod(uNoise, p.xz * 0.0023 + uStormScroll.xy, log2(max(stepLen * 0.29, 1.0)));
+              float n = nz.r;
+              float s = snowAt(p.xz + (nz.rg - 0.5) * 170.0);                                            // its edge is ragged, and drifts
+              if (s > 0.002) {
+                float n2 = textureLod(uNoise, p.xz * 0.011 + p.y * 0.007 + uStormScroll.xy * 4.0, log2(max(stepLen * 1.4, 1.0))).g;
+                float top = uStorm.y * (0.42 + 0.58 * s) + 95.0 * (n - 0.5);                          // it heaps up in places and sags in others
+                float body = s * s * (1.0 - smoothstep(top - uStorm.z, top, p.y)) * (0.5 + 1.0 * n2);
+                float a = 1.0 - exp(-uStorm.x * body * stepLen);
+                float high = clamp((p.y - (top - 2.2 * uStorm.z)) / (2.2 * uStorm.z), 0.0, 1.0);     // the top of the bank has the moon on it
+                float up = clamp((p.y - 30.0) / max(top - 30.0, 1.0), 0.0, 1.0);                        // brighter toward its head than its foot
+                acc += trans * a * mix(deepCol, litCol, max(high * (0.4 + 0.6 * n2), front * trans * (0.45 + 0.55 * up) * (0.8 + 0.4 * n2)));
+                trans *= 1.0 - a;
+                if (trans < 0.015) break;
+              }
+            }
+            col = col * trans + acc;
+          }
+        }
 
         // signed circle of confusion: − in front of the focal plane, + behind
         float coc = uDof.y * clamp(1.0 - uDof.x / max(dist, 0.05), -1.0 / max(uDof.y, 1e-3), 1.0);
@@ -2692,7 +4451,11 @@ function setupDebug() {
   const g = G;
   const api = {
     version: UP.version,
-    params: { BIRD, BP, FLAP, FLY, FP, CAM, AP, AUD, SKY, LAND, LP, POST, GOV, UP },
+    params: { BIRD, BP, FLAP, FLY, FP, CAM, AP, AUD, SKY, LAND, LP, POST, GOV, UP, FOE, AIM, SUM, DRG, STORM },
+    game: g, worldCheck, landHeight, snowAt, world: WORLD,
+    // put the camera anywhere (null to give it back)
+    photo(pos, look) { g.photo = pos ? { pos: new T.Vector3(pos[0], pos[1], pos[2]), look: new T.Vector3(look[0], look[1], look[2]) } : null; },
+    foes() { return FOE.list.map((f) => ({ id: f.id, alive: f.alive, mode: f.mode, x: +f.x.toFixed(2), y: +f.y.toFixed(2), z: +f.z.toFixed(2), yaw: +f.yaw.toFixed(2), speed: +f.speed.toFixed(2), scale: +f.scale.toFixed(2) })); },
     info() {
       const r = g.renderer.info;
       return {
@@ -2703,6 +4466,8 @@ function setupDebug() {
       };
     },
     timeScale(x) { UP.timeScale = x; },
+    // what a device that refuses the custom shaders gets (for testing that path)
+    fallback() { fallbackGraphics(); return !!UP.graphicsFallback; },
     // for testing the controls: the input object, and where a world point lands across the screen (-1 left … +1 right)
     input: g.input, flight: g.flight,
     screenX(x, y, z) { g.camera.updateMatrixWorld(); return new T.Vector3(x, y, z).project(g.camera).x; },
@@ -2743,7 +4508,12 @@ function setupDebug() {
       for (const b of spec.beats || []) playWingbeat(kit, b, b.at);
       for (const e of spec.talons || []) playTalons(kit, e.s, e.at);
       for (const e of spec.flares || []) playFlare(kit, e.s, e.at);
-      if (spec.wind && spec.wind.length) { buildWind(kit); for (const w of spec.wind) setWind(kit, w.at, w.v, w.at, w.low); }
+      for (const e of spec.hisses || []) playHiss(kit, e.at, e.dur, e.s, e.pan || 0);
+      for (const e of spec.strikes || []) playStrike(kit, e.at, e.s, e.kind || 'viper');
+      for (const e of spec.deaths || []) playFoeDeath(kit, e.at, e.s);
+      for (const e of spec.locks || []) playLock(kit, e.at);
+      for (const e of spec.casts || []) playStockCast(kit, e.at, e.kind);
+      if (spec.wind && spec.wind.length) { buildWind(kit); for (const w of spec.wind) { setWind(kit, w.at, w.v, w.at, w.low); setStorm(kit, w.at, w.storm || 0, w.gust === undefined ? 0.5 : w.gust, w.at); } }
       Object.assign(AP, keep);
       const buf = await ctx.startRendering();
       const enc = (f32) => { const u8 = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength); let s = ''; for (let i = 0; i < u8.length; i += 32768) s += String.fromCharCode.apply(null, u8.subarray(i, i + 32768)); return btoa(s); };

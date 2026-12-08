@@ -11,9 +11,34 @@ This repo holds the built game only; the source project is not here.
 - `assets/index-*.js` — the game bundle (three.js and the game, minified).
 - `assets/shion-upgrade-*.js` — a readable add-on module (December 2026): a bigger
   Shion, wingbeat sound tied to her real wing strokes, the flight model, steering
-  that turns the way you push, the sky, moor, tarn and grass, and the
-  fog/focus/grade passes. It attaches to the running game from outside. Its header
-  comment explains how, section by section.
+  that turns the way you push, the sky, the land (moor, lake, pass and storm), the
+  crawlers, the aim, the summons' attack, the dragon, and the fog/focus/grade
+  passes. It attaches to the running game from outside. Its header comment explains
+  how, section by section.
+- `models/dragon.glb` — the dragon sculpture the add-on animates.
+
+### The wider moor (December 2026, second update)
+
+The map is five times as far across as it was: the edge is about 1 km from the first
+stone instead of 210 m. One function gives the height of the land everywhere
+(`landHeight` in the add-on, section 58); the game collides with it directly and the
+graphics card draws from two maps baked from the same function at start-up.
+
+- **The lake** lies toward the moon, south-west of the stones: shallows, reed beds,
+  three islands, a perch stone on the largest island and one on the near shore.
+- **The storm** stands the other way, north-east: a pass climbs between two tall gate
+  stones into a high basin. Frost, snow, wind and falling snow all grow from one
+  field (`snowAt`), so there is no line to cross. Snow-laden pines stand in the basin
+  and she cannot fly through them. A perch stone stands inside.
+- **A violet light** stands over the first stone and is drawn only from far away, as
+  a way home (`LP.beacon` in section 60 sets its brightness; 0 removes it).
+- **Crawlers**: giant roach-centipedes scurry among the stones as practice targets.
+  They die when a summon reaches them and come back a few seconds later.
+- **Aim**: hold F (or the Aim button on a phone). The camera closes in over her
+  shoulder and locks on to the nearest crawler ahead; a summon cast while locked goes
+  for it, and the camera follows the summon in and returns.
+- **The dragon**: `models/dragon.glb` is a static sculpture with no skeleton. The
+  add-on gives it a spine in code (section 49) and it roams the moor round the stones.
 
 ### Steering
 
