@@ -12,9 +12,9 @@ This repo holds the built game only; the source project is not here.
 - `assets/shion-upgrade-*.js` — a readable add-on module (December 2026): a bigger
   Shion, wingbeat sound tied to her real wing strokes, the flight model, steering
   that turns the way you push, the sky, the land (moor, lake, pass and storm), the
-  crawlers, the aim, the summons' attack, the dragon, and the fog/focus/grade
-  passes. It attaches to the running game from outside. Its header comment explains
-  how, section by section.
+  crawlers, the aim, the summons' attack, the dragon, the snow princess and her fire,
+  the other creatures' looks, and the fog/focus/grade passes. It attaches to the
+  running game from outside. Its header comment explains how, section by section.
 - `models/dragon.glb` — the dragon sculpture the add-on animates.
 - `models/yuki-onna.glb`, `models/pink-smoke-fish.glb`, `models/shard-swarm.glb`,
   `models/shard-single.glb`, `models/shapeshifter/` — the bundle creatures above.
@@ -51,6 +51,8 @@ each is drawn only from near enough to be seen.
 
 - **Yuki-onna** (`models/yuki-onna.glb`) stands in the snow by the stone in the storm
   basin, facing whoever lands there. Her 266 parts are welded into 8 meshes.
+  She has since become the snow princess (below), built in code; the file is kept
+  but no longer drawn.
 - **Pink Smoke Fish** (`models/pink-smoke-fish.glb`) glides round the largest island
   of the lake, playing its own five-second glide. It is drawn 2.2 times its file
   size, glows a little, and writes its depth where the smoke is dense so the lake
@@ -107,6 +109,68 @@ head, a long snake of 528 triangular mirror panes held in a lattice of lead (sec
 - **Testing.** In the browser console, `__violet.up.wyrm('lances')` forces a move
   (`wheels`, `dragonflies`, `cage`, `bird`, `sword`, or `shatter`), and
   `__violet.up.wyrmInfo()` reports where the panes are.
+
+### The snow princess (December 2026, fifth update)
+
+Yuki-onna is now the snow princess, built in code (section 65) rather than loaded from
+her block model. She stands 2.2 m tall in a white shiromuku kimono with a train, long
+furisode sleeves that hang from her arms whatever they do, an obi tied in a butterfly
+bow, white hair to below her hips that moves in the wind, and eyes under real lids.
+
+- **At peace.** She stands with her hands folded in the falling snow, with diamond dust
+  glittering round her. Within about 70 m she opens her eyes and follows Shion.
+- **The turn.** Fly within about 30 m of her, or strike her, and she turns. Her eyes
+  fill with black from the pupil out, black runs down her face, ink rises through her
+  white silk in veins, her hair lifts, she rises off the snow and fire starts in her
+  palms. If Shion is within 75 m, the camera comes in close on her face and time
+  slows for a moment.
+- **Six stages of fire, coolest to hottest:** red, orange, yellow, white, blue, then
+  deep purple. Summon strikes drive her from one stage to the next (2, 2, 3, 3 and 3
+  strikes; 4 in the purple). Each new stage starts with a flare and a ring of the new
+  colour, her moves come faster, and from the fifth stage on she sometimes throws two
+  at once.
+- **The prism.** After the blue stage she spins and for a few seconds throws every
+  colour at once: five spiral streams, five rings, and five orbs juggled round her
+  that meet over her head and burst. Then all of it turns deep purple, and she fights
+  the last stage in purple fire.
+- **Her moves** (section 65b). *Petals*: jets of flame in a slowly turning ring.
+  *Lanterns*: fire-lanterns that gather round her and are sent after Shion one by
+  one. *Stream*: a stream of flame from her hand that follows Shion a little late.
+  *Ring*: arms crossed, then flung open, sending a wall of fire out across the snow.
+  *Vortex*: a funnel of fire that rises round her and walks toward Shion. *Pillars*:
+  the snow glows under Shion, then erupts in columns of fire. She starts with the
+  first three; the ring joins in the second stage, the vortex in the third and the
+  pillars in the fourth.
+- **The fall.** Struck enough in purple, her fire dies in a burst of steam, the ink
+  drains out of her and she settles to the snow at peace again. She cannot be woken
+  for 40 s after that. If Shion flies more than 240 m away, she calms down without a
+  fight.
+- **Blows** do no damage, as with the wyrm: a burst of her fire knocks Shion off her
+  line.
+- **Fire** (section 66) is a cloud of small soft flames that noise reshapes every
+  frame, coloured by temperature so that each flame's core is hotter and paler than
+  its tips, with smoke, embers, heat shimmer and a flickering light on the snow. The
+  graphics card works out where every particle is, so the whole fight took under
+  0.4 ms of processor time a frame on the test machine. Phones draw fewer flames.
+- **Testing.** In the browser console, `__violet.up.yuki('wake')` wakes her;
+  `yuki('phase 4')`, `yuki('prism')`, `yuki('fall')`, `yuki('calm')` or a move name
+  such as `yuki('vortex')` force the rest, and `__violet.up.yukiInfo()` reports her
+  state.
+
+The rest of the cast was brought up to match (sections 64b and 67):
+
+- **Ink shapeshifter.** Each change is painted as a sumi-e painter would make it: the
+  old form bursts into drops of ink that splash on the grass, brush strokes spiral up
+  round it painting the new shape, the spilled ink runs back up into it, and a brushed
+  ensō circle is left under the new form and dries away. The ink is wet lacquer, near
+  black with a gloss coat and a violet-green sheen. Changes now play at 0.75 speed.
+- **Shard swarm**: obsidian. **Smoke fish**: drifting smoke that thins at its edges
+  and leaves a rose-smoke trail. **Crawlers**: lacquered chitin with fine grooves.
+  **Vipers**: wet scales with an iridescent film. **Spirit foxes**: green foxfire
+  burning along their three tails and trailing from their paws.
+
+On a phone, pressing and holding a button no longer selects its text, opens the
+long-press menu or flashes a grey box (a style rule in `index.html`).
 
 ### Steering
 

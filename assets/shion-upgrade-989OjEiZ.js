@@ -41,7 +41,12 @@
  *   58 world     the shape of the land (one function, in JavaScript and GLSL) and its baked maps
  *   60 land      terrain, stones, rocks, grass, reeds, water, the light over the first stone
  *   62 snow      the storm in the high basin: falling snow, pines, wind, light
- *   64 creatures the models from the transfer bundle: Yuki-onna, the smoke fish, the shard swarm, the ink shapeshifter
+ *   64 creatures the models from the transfer bundle: the smoke fish, the shard swarm, the ink shapeshifter
+ *   64b ink     the shapeshifter's changes painted: ink drops, brush strokes, an ensō
+ *   65 yuki      the snow princess, built in code: kimono, sleeves, face, eyes, hair, hands
+ *   65b yukifight her turn to black and her five fires, then the purple
+ *   66 fire      flame, smoke, embers and their light, drawn after the air pass
+ *   67 cast      obsidian swarm, moving smoke on the fish, chitin crawlers, wet scales, foxfire
  *   70 post      fog, the storm's bank of cloud, depth of field, grade
  *   80 governor  sheds extras if the frame rate stays low
  *   90 debug     window.__violet.up
@@ -52,12 +57,13 @@ let G = null;     // the game object
 let CTX = null;   // everything the bundle handed over
 
 const UP = {
-  version: '2026-12-08.3',
+  version: '2026-12-08.4',
   active: false,
   tier: null,
   errors: [],
   stages: [],
   timeScale: 1,
+  debugShaders: /[?&]shaders=keep/.test(location.search),
   clock: 0,          // seconds of game time since the upgrade went live
   frame: 0,
 };
@@ -245,10 +251,13 @@ async function setupAll(rep) {
   rep(0.86, 'Shaping the moor');
   stage('land', setupLand);
   stage('snow', setupSnow);
+  stage('fire', setupFire);
   stage('creatures', setupCreatures);
+  stage('yuki', setupYuki);
   await nextFrame();
   rep(0.93, 'Letting the mist in');
   stage('foes', setupFoes);
+  stage('cast', setupCast);
   stage('aim', setupAim);
   stage('summon', setupSummon);
   stage('dragon', setupDragon);
@@ -282,7 +291,7 @@ function setupFrameHooks() {
   g.world.update = function (birdPos, camPos) {
     stockWorldUpdate(birdPos, camPos);
     const dt = UP.dt || 0.016;
-    try { updateSky(dt); updateLand(dt); updateSnow(dt); updateWind(dt); updateFoes(dt); updateAim(dt); updateDragon(dt); updateCreatures(dt); } catch (e) { if (!UP.frameErr) { UP.frameErr = true; warn('frame', e); } }
+    try { updateFire(dt); updateSky(dt); updateLand(dt); updateSnow(dt); updateWind(dt); updateFoes(dt); updateAim(dt); updateDragon(dt); updateCreatures(dt); updateYuki(dt); updateCast(dt); } catch (e) { if (!UP.frameErr) { UP.frameErr = true; warn('frame', e); } }
     if (DBG.orbit) dbgOrbit();
   };
 }
@@ -858,7 +867,7 @@ const FP = {
 };
 
 let _fe, _fv1, _fv2, _fq1;
-function flyEvent(kind, s, more) { FLY.events.push(Object.assign({ at: UP.clock, kind, s }, more)); if (FLY.events.length > 240) FLY.events.shift(); }
+function flyEvent(kind, s, more) { FLY.events.push(Object.assign({ at: UP.clock, kind, s }, more)); if (FLY.events.length > (FLY.cap || 240)) FLY.events.shift(); }
 function setQuatYPR(q, yaw, pitch, roll) { _fe.set(-pitch, yaw, roll, 'YXZ'); return q.setFromEuler(_fe); }
 
 function setupFlight() {
@@ -1222,6 +1231,8 @@ function cameraPost(chase, dt, flight) {
   cam.rotateX((vnoise2(t * 0.31, 0.5, 21) - 0.5) * 2 * a);
   cam.rotateY((vnoise2(t * 0.27, 4.5, 22) - 0.5) * 2 * a);
   cam.rotateZ((vnoise2(t * 0.19, 8.5, 23) - 0.5) * a);
+  // the snow princess's turn: a moment close on her face (65b)
+  if (CAM.cine) ykCineUpdate(cam, dt);
   // a blow shakes the lens, and the shake dies away
   if (CAM.shake > 0.002) {
     CAM.shake = damp(CAM.shake, 0, 3.4, dt);
@@ -1273,7 +1284,7 @@ const AP = {
   breath: 0.03,
   reverb: 0.12,
   wind: 1.0,
-  hiss: 0.07, strike: 0.5, crack: 1.4, squelch: 1.6, screech: 0.2, lock: 0.14, storm: 0.5, glass: 0.5,     // summons, foes, the aim tick
+  hiss: 0.07, strike: 0.5, crack: 1.4, squelch: 1.6, screech: 0.2, lock: 0.14, storm: 0.5, glass: 0.5, fire: 0.55,     // summons, foes, the aim tick
   limAt: -6,               // limiter threshold, dB
   limiter: 1,              // 0 switches the limiter off (measurement only)
 };
@@ -2078,10 +2089,10 @@ function updateFoes(dt) {
 }
 
 // ---- what the aim and the summons ask of them
-function foeTargetable(f) { if (f.dragon) return dragonTargetable(); return f.alive && f.mode !== 'struck' && f.mode !== 'dying' && f.mode !== 'gone'; }
+function foeTargetable(f) { if (f.dragon) return dragonTargetable(); if (f.yuki) return yukiTargetable(); return f.alive && f.mode !== 'struck' && f.mode !== 'dying' && f.mode !== 'gone'; }
 // everything the aim may take: the crawlers, and the wyrm when it can be struck
 const _foeCand = [];
-function foeCandidates() { _foeCand.length = 0; for (const f of FOE.list) _foeCand.push(f); if (DRG.ready && dragonTargetable()) _foeCand.push(DRG.proxy); return _foeCand; }
+function foeCandidates() { _foeCand.length = 0; for (const f of FOE.list) _foeCand.push(f); if (DRG.ready && dragonTargetable()) _foeCand.push(DRG.proxy); if (YK.ready && yukiTargetable()) _foeCand.push(YKF.proxy); return _foeCand; }
 // the nearest live one with any plate within r of a point
 function foeNear(x, y, z, r) {
   let best = null, bd = r;
@@ -2092,11 +2103,12 @@ function foeNear(x, y, z, r) {
       if (d < bd) { bd = d; best = f; }
     }
   }
-  return best || dragonNear(x, y, z, r);
+  return best || dragonNear(x, y, z, r) || yukiNear(x, y, z, r);
 }
 // kind: 'viper' | 'fox' — what struck it
 function foeHit(f, kind) {
   if (f.dragon) return dragonHit(f, kind);
+  if (f.yuki) return yukiHit(f, kind);
   if (!foeTargetable(f)) return false;
   f.mode = 'struck'; f.t = 0.42; f.flash = 1; f.killer = kind; FOE.kills++;
   const sp = G.spirits, smoke = sp && sp.smoke, color = kind === 'fox' ? sp.foxSmoke : sp.viperSmoke;
@@ -2173,7 +2185,7 @@ function updateAim(dt) {
   let best = null, bestScore = 1e9, cur = null;
   for (const e of foeCandidates()) {
     if (!foeTargetable(e)) continue;
-    const range = e.dragon ? P.range * 1.9 : P.range;                       // the wyrm is big: it can be taken from farther off
+    const range = e.dragon ? P.range * 1.9 : e.yuki ? P.range * 1.4 : P.range;                       // the wyrm is big: it can be taken from farther off
     const dx = e.ax - bp.x, dy = e.ay - bp.y, dz = e.az - bp.z, d = Math.hypot(dx, dy, dz), off = Math.abs(wrapPi(Math.atan2(dx, dz) - f.yaw));
     if (e === AIM.target && AIM.held && d < range * 1.25 && off < P.keepCone) cur = e;
     if (d > range || off > P.cone) continue;
@@ -5391,7 +5403,6 @@ function buildPines() {
 // ============================================================================
 // 64 creatures — the models from the transfer bundle, each given a place.
 //
-//   Yuki-onna          stands in the snow by the stone in the storm basin
 //   Pink Smoke Fish    glides round the largest island of the lake
 //   Shard Swarm        a hundred black needles over the moor to the south-east,
 //                      running through their shapes
@@ -5418,7 +5429,6 @@ const INK_FORMS = ['horse', 'bird', 'whale', 'cat'];
 function setupCreatures() {
   if (!T.GLTFLoader) { warn('creatures: no glTF loader was handed over'); return; }
   const fail = (what) => (e) => { warn('creature not loaded: ' + what, e); UP.errors && UP.errors.push(what + ': ' + (e && e.message)); };
-  loadYuki().catch(fail('yuki-onna'));
   loadFish().catch(fail('pink smoke fish'));
   loadSwarm().catch(fail('shard swarm'));
   loadInk().catch(fail('ink shapeshifter'));
@@ -5546,7 +5556,7 @@ async function loadFish() {
     if (!o.isMesh) return;
     const mat = o.material;
     mat.emissive = new T.Color(0.55, 0.22, 0.36); mat.emissiveMap = mat.map || null; mat.emissiveIntensity = 0.5;
-    mat.transparent = true; mat.depthWrite = true; mat.alphaTest = 0.07; mat.needsUpdate = true;
+    mat.transparent = true; mat.depthWrite = true; mat.alphaTest = 0.07; castSmoke(mat);
     o.renderOrder = order[mat.name] || 17;
   });
   const group = new T.Group(); group.name = 'violet-smoke-fish'; group.add(rig); group.scale.setScalar(P.scale);
@@ -5556,6 +5566,7 @@ async function loadFish() {
   const c = { name: 'fish', group, see: 420, mixer, a: Math.random() * TAU };
   c.update = (dt, t) => {
     mixer.update(dt);
+    castFishTrail(c, dt);
     c.a += (P.speed / P.radius) * dt;                                          // round the island, the way the hands of a clock do not
     const r = P.radius + 9 * Math.sin(c.a * 3.0), x = isle[0] + Math.sin(c.a) * r, z = isle[1] + Math.cos(c.a) * r;
     const heading = c.a + Math.PI / 2 + Math.atan2(27 * Math.cos(c.a * 3.0), r);
@@ -5580,7 +5591,7 @@ async function loadSwarm() {
     shards.push({ times: pos.times, pos: pos.values, rot: rot.values, scale: node ? node.scale.clone() : new T.Vector3(1, 1, 1) });
   }
   if (!shards.length) throw new Error('no needle paths in shard-swarm.glb');
-  const mat = needle.material; mat.envMapIntensity = 1.5;
+  const mat = needle.material; castObsidian(mat);                          // volcanic glass (67)
   const mesh = new T.InstancedMesh(needle.geometry, mat, shards.length);
   mesh.frustumCulled = false; mesh.castShadow = UP.tier.name !== 'low'; mesh.receiveShadow = false;
   const group = new T.Group(); group.name = 'violet-shard-swarm'; group.add(mesh);
@@ -5622,7 +5633,7 @@ async function loadInk() {
   const c = { name: 'ink', group, see: 460, form: 'puddle', next: null, body: null, mixer: null, playing: 0, hold: 3, loading: false, changes: 0 };
   // Ink is black. The files give it a full white sheen, which this renderer turns into a pale bloom over the whole
   // surface under the moon; a trace of it is enough to catch the light along an edge.
-  const tune = (scene) => scene.traverse((o) => { if (o.isMesh && o.material && o.material.sheen) { o.material.sheen = 0.05; o.material.envMapIntensity = 0.85; o.material.needsUpdate = true; } });
+  const tune = (scene) => inkTune(scene);                                      // wet lacquer with an oily sheen (64b)
   const show = (scene, keep) => {                                              // put a loaded file in the pool's place, welded
     tune(scene);
     for (const root of scene.children.slice()) if (root.children.length) weldMeshes(root);
@@ -5639,10 +5650,11 @@ async function loadInk() {
     c.loading = true; c.next = to;
     loadGLB('./models/shapeshifter/transitions/' + c.form + '_to_' + to + '.glb').then((g) => {
       show(g.scene, null);
-      c.mixer = new T.AnimationMixer(g.scene);
+      c.mixer = new T.AnimationMixer(g.scene); c.mixer.timeScale = 0.75;      // a little slower, to give the brush its time
       let longest = 0;
       for (const clip of g.animations) { const a = c.mixer.clipAction(clip); a.setLoop(2200 /* once */, 1); a.clampWhenFinished = true; a.play(); longest = Math.max(longest, clip.duration); }
-      c.playing = longest; c.rising = g.scene.children.find((r) => r.name.toLowerCase() === 'ink' + to) || null;
+      c.playing = longest / 0.75; c.rising = g.scene.children.find((r) => r.name.toLowerCase() === 'ink' + to) || null;
+      try { inkChangeStart(c, c.playing); } catch (e) { warn('ink change', e); }
       c.loading = false;
     }).catch((e) => {
       // without the transition, take the form itself
@@ -5653,6 +5665,7 @@ async function loadInk() {
     return true;
   };
   c.update = (dt, t) => {
+    inkUpdate(dt);
     const f = G.flight, d = Math.hypot(f.position.x - P.x, f.position.z - P.z);
     if (c.playing > 0) {
       c.mixer.update(dt); c.playing -= dt;
@@ -5673,6 +5686,7 @@ async function loadInk() {
     else { const others = INK_FORMS.filter((n) => n !== c.form); c.change(others[Math.floor(Math.random() * others.length)]); }
   };
   CRE.ink = creatureAdd(c);
+  inkSetup(group);
 }
 
 function updateCreatures(dt) {
@@ -5683,6 +5697,2768 @@ function updateCreatures(dt) {
     if (c.update) { try { c.update(dt, t); } catch (e) { warn('creature ' + c.name, e); c.update = null; } }
     c.group.visible = d < Math.min(c.see, CRE.P.see);
   }
+}
+
+// ============================================================================
+// 64b ink — the shapeshifter's changes, painted.
+//
+// Each change of the ink creature is played from its transition file (the old
+// form sinks, a blob bridges, the new one rises). Over that, the change is made
+// as a sumi-e painter would make it:
+//
+//   burst    the old form flies apart in drops of ink that arc out and splash
+//            flat on the grass
+//   brush    calligraphic strokes wind up round it in spirals, dry at their tails,
+//            painting the new shape in the air
+//   return   the spilled ink runs back across the ground and up into it
+//   enso     a brushed circle is left on the ground under the new form, open at
+//            one side as a painter leaves it, and dries away
+//
+// The ink itself is wet lacquer: near black, a clear glossy coat, and the thin
+// oily sheen of violet and green that ink shows where the light glances off it.
+// ============================================================================
+
+const INK = { drops: null, n: 0, d: [], ribbons: [], enso: null, active: null, mat: null, t: 0, P: { drops: { low: 50, medium: 90, high: 140 } } };
+
+function inkSetup(group) {
+  const tier = UP.tier.name, n = INK.P.drops[tier];
+  // the ink: lacquer black, glossy, an oily violet-green film where the light glances
+  INK.mat = new T.MeshPhysicalMaterial({ color: 0x050409, roughness: 0.14, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.05, iridescence: 0.75, iridescenceIOR: 1.45, iridescenceThicknessRange: [180, 520], envMapIntensity: 1.3 });
+  const geo = new T.SphereGeometry(1, 10, 8);
+  const drops = new T.InstancedMesh(geo, INK.mat, n);
+  drops.frustumCulled = false; drops.count = 0; drops.castShadow = false;
+  G.scene.add(drops); INK.drops = drops; INK.n = n;
+  for (let i = 0; i < n; i++) INK.d.push({ p: new T.Vector3(), v: new T.Vector3(), r: 0.05, mode: 0, t: 0, home: new T.Vector3(), flat: 0 });
+  // calligraphy strokes: ribbons rebuilt each frame while a change is under way
+  const rmat = new T.MeshPhysicalMaterial({ color: 0x040308, roughness: 0.2, clearcoat: 1, clearcoatRoughness: 0.08, iridescence: 0.5, iridescenceIOR: 1.4, side: 2, transparent: false, alphaTest: 0.5 });
+  rmat.onBeforeCompile = (sh) => {
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nattribute vec2 aBrush; varying vec2 vBrush;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvBrush = aBrush;');
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
+      varying vec2 vBrush;
+      float inkH(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }`).replace('#include <alphatest_fragment>', `
+      // a dry brush: bristle streaks along the stroke that break up toward its tail
+      float across = vBrush.x, along = vBrush.y;
+      float bristle = inkH(vec2(floor(across * 26.0), 3.0));
+      float dry = smoothstep(0.25, 1.0, 1.0 - along) * 0.9;
+      float keep = step(dry * bristle + 0.04 * sin(along * 80.0 + across * 30.0), 0.55);
+      keep *= smoothstep(0.0, 0.07, across) * smoothstep(1.0, 0.93, across);
+      if (keep < 0.5) discard;
+      #include <alphatest_fragment>`);
+  };
+  for (let k = 0; k < 4; k++) {
+    const segs = 48, g = new T.BufferGeometry();
+    g.setAttribute('position', new T.BufferAttribute(new Float32Array((segs + 1) * 2 * 3), 3).setUsage(35048));
+    g.setAttribute('normal', new T.BufferAttribute(new Float32Array((segs + 1) * 2 * 3), 3).setUsage(35048));
+    const br = new Float32Array((segs + 1) * 2 * 2);
+    for (let i = 0; i <= segs; i++) { br[i * 4] = 0; br[i * 4 + 1] = i / segs; br[i * 4 + 2] = 1; br[i * 4 + 3] = i / segs; }
+    g.setAttribute('aBrush', new T.BufferAttribute(br, 2));
+    const I = []; for (let i = 0; i < segs; i++) { const a = i * 2; I.push(a, a + 1, a + 3, a, a + 3, a + 2); }
+    g.setIndex(I); g.boundingSphere = new T.Sphere(new T.Vector3(), 50);
+    const m = new T.Mesh(g, rmat); m.frustumCulled = false; m.visible = false;
+    G.scene.add(m); INK.ribbons.push({ mesh: m, segs, phase: k * TAU / 4 + Math.random() * 0.4, dir: k % 2 ? 1 : -1 });
+  }
+  // the ensō and the wash: one ground decal
+  const R = 7, N = 40, P = [], UV = [], I = [], cx = group.position.x, cz = group.position.z, cy = group.position.y;
+  for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) { const x = (i / N * 2 - 1) * R, z = (j / N * 2 - 1) * R; P.push(x, landHeight(cx + x, cz + z) - cy + 0.03, z); UV.push(x / R, z / R); }
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) { const a = j * (N + 1) + i; I.push(a, a + N + 1, a + 1, a + 1, a + N + 1, a + N + 2); }
+  const eg = new T.BufferGeometry(); eg.setAttribute('position', new T.Float32BufferAttribute(P, 3)); eg.setAttribute('uv', new T.Float32BufferAttribute(UV, 2)); eg.setIndex(I);
+  const emat = new T.ShaderMaterial({
+    transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+    uniforms: { uWash: { value: 0 }, uEnso: { value: 0 }, uDry: { value: 0 }, uStart: { value: 0 }, tNoise: { value: FX.noise } },
+    vertexShader: 'varying vec2 vU; void main(){ vU = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: `
+      uniform float uWash; uniform float uEnso; uniform float uDry; uniform float uStart; uniform sampler2D tNoise; varying vec2 vU;
+      void main() {
+        float r = length(vU) * 7.0, a = atan(vU.y, vU.x);
+        vec4 n = texture2D(tNoise, vU * 1.7 + 0.2);
+        // the wash: ink bleeding into wet ground, feathered at its edge
+        float wr = uWash * (3.2 + 1.4 * (n.r - 0.5));
+        float wash = (1.0 - smoothstep(wr * 0.6, wr, r)) * 0.55 * uWash;
+        // the ensō: one stroke round, thick where the brush came down, thinning, open where it lifted
+        float u = fract((a - uStart) / 6.2832);
+        float drawn = step(u, uEnso * 0.93);
+        float w = mix(0.42, 0.12, u) * (0.85 + 0.3 * n.g);
+        float ring = (1.0 - smoothstep(w * 0.75, w, abs(r - 3.6 - 0.25 * sin(a * 3.0 + n.b * 2.0)))) * drawn;
+        float bristle = step(0.35 + 0.5 * u, texture2D(tNoise, vec2(u * 6.0, r * 0.6)).r + 0.25);
+        ring *= mix(1.0, bristle, smoothstep(0.4, 1.0, u));
+        float ink = max(wash, ring) * (1.0 - uDry);
+        if (ink < 0.004) discard;
+        gl_FragColor = vec4(vec3(0.012, 0.010, 0.018), ink * 0.92);
+      }`,
+  });
+  const em = new T.Mesh(eg, emat); em.position.copy(group.position); em.renderOrder = 0; em.frustumCulled = false; em.visible = false;
+  G.scene.add(em); INK.enso = em;
+}
+
+// a change begins: `body` is the file now playing, `dur` its length in seconds
+function inkChangeStart(c, dur) {
+  if (!INK.drops) return;
+  const g = c.group, box = new T.Box3().setFromObject(c.body), ctr = box.getCenter(new T.Vector3()), size = box.getSize(new T.Vector3());
+  const gy = landHeight(g.position.x, g.position.z);
+  INK.active = { c, t: 0, dur, ctr, size, gy };
+  // the burst: drops from all over the old form, arcing out and up
+  let k = 0;
+  for (const d of INK.d) {
+    d.mode = 1; d.t = 0;
+    d.p.set(ctr.x + (Math.random() - 0.5) * size.x * 0.8, gy + 0.2 + Math.random() * Math.max(0.4, size.y * 0.8), ctr.z + (Math.random() - 0.5) * size.z * 0.8);
+    const a = Math.random() * TAU, sp = 2.5 + Math.random() * 6;
+    d.v.set(Math.cos(a) * sp, 2.5 + Math.random() * 5.5, Math.sin(a) * sp);
+    d.r = lerp(0.035, 0.11, Math.random() ** 1.6); d.flat = 0;
+    d.home.copy(ctr); d.home.y = gy + 0.3 + Math.random() * Math.max(0.3, size.y * 0.6);
+    k++;
+  }
+  INK.drops.count = INK.n;
+  for (const r of INK.ribbons) { r.mesh.visible = true; r.phase = Math.random() * TAU; }
+  const e = INK.enso.material.uniforms; e.uWash.value = 0; e.uEnso.value = 0; e.uDry.value = 0; e.uStart.value = Math.random() * TAU;
+  INK.enso.visible = true;
+  inkSound('splash', g.position);
+}
+
+const _ink = { m: null, q: null, s: null, v: null, up: null };
+function inkUpdate(dt) {
+  if (!INK.drops) return;
+  if (!_ink.m) { _ink.m = new T.Matrix4(); _ink.q = new T.Quaternion(); _ink.s = new T.Vector3(); _ink.v = new T.Vector3(); _ink.up = new T.Vector3(0, 1, 0); }
+  const A = INK.active;
+  const e = INK.enso.material.uniforms;
+  if (!A) inkDrips(dt);
+  if (!A) {
+    // after a change the circle dries away
+    if (INK.enso.visible) { e.uDry.value = Math.min(1, e.uDry.value + dt / 4); if (e.uDry.value >= 1) INK.enso.visible = false; }
+    return;
+  }
+  A.t += dt;
+  const u = A.t / A.dur, ctr = A.ctr;
+  // --- the drops
+  let live = 0;
+  for (let i = 0; i < INK.n; i++) {
+    const d = INK.d[i];
+    if (d.mode === 0) { _ink.m.makeScale(0, 0, 0); INK.drops.setMatrixAt(i, _ink.m); continue; }
+    live++;
+    if (d.mode === 1 || d.mode === 2) {
+      // flying, or lying splashed on the ground
+      if (u > 0.5 + 0.2 * (i / INK.n)) { d.mode = 3; d.t = 0; d.v.set(0, 0, 0); }
+      if (d.mode === 1) {
+        d.v.y -= 9.8 * dt; d.p.addScaledVector(d.v, dt);
+        const gy = landHeight(d.p.x, d.p.z);
+        if (d.p.y < gy + d.r * 0.3) { d.p.y = gy + 0.012; d.mode = 2; d.flat = 0; if (Math.random() < 0.05) inkSound('drip', d.p); }
+      } else d.flat = Math.min(1, d.flat + dt * 6);
+    } else if (d.mode === 3) {
+      // drawn home: along the ground, then up into the new form
+      d.t += dt;
+      _ink.v.subVectors(d.home, d.p); const dist = _ink.v.length();
+      const sp = 3 + 9 * Math.min(1, d.t * 1.5);
+      if (dist < 0.15 || u > 1.05) { d.mode = 0; continue; }
+      d.p.addScaledVector(_ink.v, Math.min(1, sp * dt / dist));
+      d.flat = Math.max(0, d.flat - dt * 4);
+    }
+    // drawn: stretched along its motion in flight, a flat splash on the ground
+    const speed = d.mode === 1 ? d.v.length() : d.mode === 3 ? 6 : 0;
+    if (d.flat > 0.01 && d.mode !== 1) {
+      const k = d.flat;
+      _ink.s.set(d.r * (1 + 1.6 * k), d.r * (1 - 0.88 * k), d.r * (1 + 1.6 * k));
+      _ink.q.identity();
+    } else {
+      _ink.v.copy(d.mode === 1 ? d.v : _ink.v.subVectors(d.home, d.p)).normalize();
+      _ink.q.setFromUnitVectors(_ink.up, _ink.v);
+      const st = 1 + Math.min(2.2, speed * 0.18);
+      _ink.s.set(d.r / Math.sqrt(st), d.r * st, d.r / Math.sqrt(st));
+    }
+    _ink.m.compose(d.p, _ink.q, _ink.s);
+    INK.drops.setMatrixAt(i, _ink.m);
+  }
+  INK.drops.instanceMatrix.needsUpdate = true;
+  // --- the brush strokes: spirals winding up round it, laid down and lifted again
+  const wind = smooth(0.12, 0.35, u) * (1 - smooth(0.78, 0.98, u));
+  for (const r of INK.ribbons) {
+    if (wind <= 0.01) { r.mesh.visible = false; continue; }
+    r.mesh.visible = true;
+    const pos = r.mesh.geometry.attributes.position, nor = r.mesh.geometry.attributes.normal, segs = r.segs;
+    const head = A.t * 2.6, len = 2.6 * wind, R0 = 1.7, H = 2.6;
+    for (let i = 0; i <= segs; i++) {
+      const s = head - len * (1 - i / segs);
+      const a = r.phase + r.dir * s * 2.4, rad = R0 * (1.05 + 0.25 * Math.sin(s * 1.7 + r.phase));
+      const y = A.gy + 0.15 + ((s * 0.42 + r.phase * 0.1) % 1) * H;
+      const x = ctr.x + Math.cos(a) * rad, z = ctr.z + Math.sin(a) * rad;
+      const w = 0.30 * Math.sin(Math.PI * Math.min(1, (i / segs) * 1.15)) * (0.6 + 0.4 * wind);
+      // the stroke's breadth stands up and down, as a brush held upright
+      pos.setXYZ(i * 2, x, y - w, z); pos.setXYZ(i * 2 + 1, x, y + w, z);
+      nor.setXYZ(i * 2, Math.cos(a), 0, Math.sin(a)); nor.setXYZ(i * 2 + 1, Math.cos(a), 0, Math.sin(a));
+    }
+    pos.needsUpdate = true; nor.needsUpdate = true;
+  }
+  if (A.t > 0.15 && !A.brushed) { A.brushed = true; inkSound('brush', A.c.group.position); }
+  // --- the wash spreads with the burst and draws back; the circle is painted as the new form stands
+  e.uWash.value = smooth(0.0, 0.25, u) * (1 - 0.7 * smooth(0.55, 0.95, u));
+  e.uEnso.value = smooth(0.62, 1.0, u);
+  if (u > 0.55 && !A.back) { A.back = true; inkSound('return', A.c.group.position); }
+  if (u >= 1.15 && live === 0) { INK.active = null; INK.drops.count = 0; for (const r of INK.ribbons) r.mesh.visible = false; }
+  else if (u >= 1.6) { INK.active = null; INK.drops.count = 0; for (const d of INK.d) d.mode = 0; for (const r of INK.ribbons) r.mesh.visible = false; }
+}
+
+// the ink on the creature's own forms: lacquer with an oily sheen
+function inkTune(scene) {
+  scene.traverse((o) => {
+    if (!o.isMesh || !o.material) return;
+    const m = o.material;
+    if (/^Ink/.test(m.name || '')) {
+      m.color.setRGB(0.012, 0.010, 0.020); m.roughness = /Matte/.test(m.name) ? 0.32 : 0.12;
+      m.clearcoat = 1; m.clearcoatRoughness = 0.06; m.sheen = 0.04;
+      m.iridescence = 0.7; m.iridescenceIOR = 1.45; m.iridescenceThicknessRange = [180, 520];
+      m.envMapIntensity = 1.25; m.needsUpdate = true;
+    } else if (/Eye/.test(m.name || '')) { m.emissiveIntensity = 1.6; m.needsUpdate = true; }
+  });
+}
+
+function inkSound(kind, at) {
+  const c = G.camera.position, d = Math.hypot(at.x - c.x, at.z - c.z), lvl = clamp(1.2 - d / 140, 0.04, 1);
+  flyEvent('ink', lvl, { k: kind });
+  const t = audioAt();
+  if (t < 0 || lvl < 0.03) return;
+  try { playInk(AUD.kit, t, kind, lvl); } catch (e) { warn('ink sound', e); }
+}
+function playInk(kit, t, kind, lvl) {
+  const ctx = kit.ctx, out = ctx.createGain(); out.gain.value = 0.5 * lvl; out.connect(kit.bus);
+  if (kind === 'splash') {
+    glassAir(kit, out, t, 0.7, 'lowpass', 2600, 300, 0.8, 0.9, 0.04);
+    glassKnock(kit, out, t, 220, 70, 0.25, 0.35);
+    for (let i = 0; i < 10; i++) glassKnock(kit, out, t + 0.25 + Math.random() * 0.6, 900 + Math.random() * 900, 400, 0.05, 0.08);
+  } else if (kind === 'brush') {
+    glassAir(kit, out, t, 1.2, 'bandpass', 1800, 700, 1.4, 0.25, 0.5);
+    glassAir(kit, out, t + 0.5, 0.9, 'bandpass', 900, 2200, 1.4, 0.2, 0.5);
+  } else if (kind === 'return') {
+    glassAir(kit, out, t, 0.8, 'lowpass', 300, 2400, 0.9, 0.6, 0.92);
+  } else if (kind === 'drip') {
+    glassKnock(kit, out, t, 1400, 500, 0.06, 0.12);
+  }
+}
+
+// between changes the creature is still wet: now and then a drop falls from it and lies on the grass a while
+function inkDrips(dt) {
+  const c = CRE.ink;
+  if (!c || !c.body || !c.group.visible || c.form === 'puddle') return;
+  INK.dripT = (INK.dripT || 0) - dt;
+  let any = false;
+  for (let i = 0; i < INK.n; i++) {
+    const d = INK.d[i];
+    if (d.mode === 0) continue;
+    any = true;
+    if (d.mode === 1) {
+      d.v.y -= 9.8 * dt; d.p.addScaledVector(d.v, dt);
+      const gy = landHeight(d.p.x, d.p.z);
+      if (d.p.y < gy + 0.01) { d.p.y = gy + 0.012; d.mode = 2; d.flat = 0; d.t = 0; }
+    } else { d.flat = Math.min(1, d.flat + dt * 6); d.t += dt; if (d.t > 3) d.r *= Math.exp(-dt * 1.5); if (d.r < 0.008) d.mode = 0; }
+    const k = d.mode === 2 ? d.flat : 0;
+    _ink.s.set(d.r * (1 + 1.6 * k), d.r * (1 - 0.88 * k) * (d.mode === 1 ? 1.8 : 1), d.r * (1 + 1.6 * k));
+    _ink.q.identity(); _ink.m.compose(d.p, _ink.q, _ink.s); INK.drops.setMatrixAt(i, _ink.m);
+  }
+  if (INK.dripT <= 0) {
+    INK.dripT = 0.25 + Math.random() * 0.5;
+    const d = INK.d.find((x) => x.mode === 0);
+    if (d) {
+      const box = INK.box || (INK.box = new T.Box3()); box.setFromObject(c.body);
+      d.p.set(lerp(box.min.x, box.max.x, 0.2 + 0.6 * Math.random()), box.min.y + 0.15 + (box.max.y - box.min.y) * 0.35 * Math.random(), lerp(box.min.z, box.max.z, 0.2 + 0.6 * Math.random()));
+      d.v.set(0, -0.5, 0); d.r = 0.02 + Math.random() * 0.03; d.mode = 1; d.flat = 0; any = true;
+      INK.drops.count = INK.n;
+    }
+  }
+  if (any) INK.drops.instanceMatrix.needsUpdate = true;
+}
+
+// ============================================================================
+// 65 yuki — the snow princess, built here in code.
+//
+// The model in the transfer bundle is a figure of 266 plain blocks. She is now
+// made from surfaces shaped by functions, the way a sculptor would rough her in:
+//
+//   kimono     one surface from hem to neck: the long tube of a shiromuku, its
+//              folds deepening toward the hem, the left panel lapped over the
+//              right, and a train that spreads behind her on the snow
+//   obi        the sash, its cord, and a butterfly bow at the back with two tails
+//   collar     two layered bands, white over ice-blue, crossing at the breast
+//   sleeves    furisode, the long hanging sleeves. They are not modelled hanging:
+//              the vertex shader hangs them from her arms every frame, so they fall
+//              straight down whatever her arms do, sway in the wind, and lift in
+//              the heat when she burns
+//   head       an egg shaped by a few dozen soft bumps and hollows: brow, sockets,
+//              nose, cheekbones, lips and chin, and a face painted over it
+//   eyes       real eyes under real lids: closed in the snow, open as you come,
+//              and filled with black, from the pupil out, when she turns
+//   hair       three hundred ribbons of white hair to below her hips, each moved
+//              in the shader: the wind, and in battle a rising heat that lifts it
+//   hands      slim hands with three poses blended (folded, open, spread)
+//
+// Everything she wears shares a few numbers (65b sets them): how far the black has
+// spread through her (uCorrupt), the colour of the fire in her (uFire), her hair's
+// lift (uFloat), and the wind. The black is ink: it rises from the hem, runs in veins
+// through the silk, darkens the embroidered snowflakes first, climbs her hair from
+// the tips, and comes from her eyes in two lines down her face. Once she burns, the
+// veins carry a thread of the fire's colour.
+//
+// She stands 2.2 m: a little more than a woman, a little less than the dead.
+// ============================================================================
+
+const YK = {
+  ready: false, group: null, body: null, head: null, armsU: null, mats: [], u: null,
+  arm: null, eyes: null, hands: null, pivot: null,
+  scale: 1.25,
+  // where things are on her (unscaled metres; she faces +Z, her left is +X)
+  shoulder: [0.186, 1.405, -0.012], neck: [0, 1.47, 0], headC: [0, 1.648, 0.012],
+};
+
+// ---------------------------------------------------------------- shared GLSL
+const YK_NOISE = /* glsl */ `
+  float ykH(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+  float ykN(vec3 x) {
+    vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(ykH(i), ykH(i + vec3(1, 0, 0)), f.x), mix(ykH(i + vec3(0, 1, 0)), ykH(i + vec3(1, 1, 0)), f.x), f.y),
+               mix(mix(ykH(i + vec3(0, 0, 1)), ykH(i + vec3(1, 0, 1)), f.x), mix(ykH(i + vec3(0, 1, 1)), ykH(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+  }
+  float ykF(vec3 p) { return 0.5 * ykN(p) + 0.25 * ykN(p * 2.03 + 1.7) + 0.125 * ykN(p * 4.1 + 3.1); }
+  // ink veins: thin branching lines where a warped field crosses its middle
+  float ykVein(vec3 p, float w) {
+    vec3 q = p + 0.3 * vec3(ykN(p * 0.9), ykN(p * 0.9 + 5.2), ykN(p * 0.9 + 9.7));
+    float r1 = 1.0 - abs(2.0 * ykN(q * 1.9) - 1.0);
+    float r2 = 1.0 - abs(2.0 * ykN(q * 4.3 + 3.3) - 1.0);
+    float r3 = 1.0 - abs(2.0 * ykN(q * 9.1 + 7.7) - 1.0);
+    float l1 = smoothstep(1.0 - w, 1.0 - w * 0.25, r1);
+    float l2 = smoothstep(1.0 - w * 0.7, 1.0 - w * 0.15, r2) * 0.85 * smoothstep(0.35, 0.6, r1);
+    float l3 = smoothstep(1.0 - w * 0.5, 1.0 - w * 0.1, r3) * 0.6 * smoothstep(0.5, 0.75, r2);
+    return max(l1, max(l2, l3));
+  }
+  // a six-armed snowflake, centred, of radius about 1
+  float ykFlake(vec2 p) {
+    float r = length(p), a = atan(p.y, p.x);
+    a = mod(a + 0.5236, 1.0472) - 0.5236;
+    vec2 q = vec2(cos(a), abs(sin(a))) * r;
+    float arm = abs(q.y) - 0.035 * (1.0 - q.x);
+    float d = max(arm, q.x - 1.0);
+    vec2 b1 = q - vec2(0.55, 0.0); float br = abs(b1.y - b1.x * 0.9) * 0.7;
+    d = min(d, max(br, max(-b1.x, b1.x - 0.28)));
+    vec2 b2 = q - vec2(0.3, 0.0); float br2 = abs(b2.y - b2.x * 0.9) * 0.7;
+    d = min(d, max(br2, max(-b2.x, b2.x - 0.18)));
+    d = min(d, abs(r - 0.16) - 0.012);
+    return 1.0 - smoothstep(0.0, 0.03, d);
+  }
+`;
+
+// uniforms every piece of her shares
+function ykUniforms() {
+  return {
+    uTime: { value: 0 }, uCorrupt: { value: 0 }, uFire: { value: new T.Color(1, 0.3, 0.05) }, uFireGlow: { value: 0 },
+    uFloat: { value: 0 }, uWind: { value: new T.Vector3(0.3, 0, 0.1) }, uLift: { value: 0 },
+    uShoulderR: { value: new T.Vector3() }, uElbowR: { value: new T.Vector3() }, uWristR: { value: new T.Vector3() },
+    uShoulderL: { value: new T.Vector3() }, uElbowL: { value: new T.Vector3() }, uWristL: { value: new T.Vector3() },
+    uHeadMat: { value: new T.Matrix4() }, uEyeBlack: { value: 0 }, uLid: { value: 0 }, uGaze: { value: new T.Vector2() },
+  };
+}
+
+// a material of hers: a physical material with the shared uniforms and a little code at known places
+function ykMaterial(params, hook) {
+  const glow = params.glow; delete params.glow;
+  const mat = new T.MeshPhysicalMaterial(params);
+  mat.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, YK.u);
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', `#include <common>
+      uniform float uTime; uniform float uCorrupt; uniform float uFloat; uniform vec3 uWind; uniform float uLift;
+      uniform vec3 uShoulderR; uniform vec3 uElbowR; uniform vec3 uWristR; uniform vec3 uShoulderL; uniform vec3 uElbowL; uniform vec3 uWristL;
+      uniform mat4 uHeadMat;
+      varying vec3 vObj; varying vec3 vObjN;
+      ${YK_NOISE}`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
+      uniform float uTime; uniform float uCorrupt; uniform vec3 uFire; uniform float uFireGlow; uniform float uEyeBlack; uniform float uLid; uniform vec2 uGaze;
+      varying vec3 vObj; varying vec3 vObjN;
+      ${YK_NOISE}`);
+    if (hook) hook(sh);
+    if (glow) sh.fragmentShader = sh.fragmentShader.replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+      { float rimG = pow(1.0 - abs(dot(normalize(vNormal), normalize(vViewPosition))), 2.0);
+        totalEmissiveRadiance += vec3(${glow.map((x) => x.toFixed(4)).join(', ')}) * (0.55 + 0.9 * rimG) * (1.0 - 0.8 * uCorrupt); }`);
+    if (!/vObj = /.test(sh.vertexShader)) sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n vObj = transformed; vObjN = objectNormal;');
+    // thin cloth and hair: whichever side we see, its normal faces us
+    if (params.side === 2) sh.fragmentShader = sh.fragmentShader.replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+      if (dot(normal, vViewPosition) < 0.0) normal = -normal;`);
+    // ink is lacquer-black: it keeps a gloss but loses the silk's soft sheen
+    if (/float yInk/.test(sh.fragmentShader)) sh.fragmentShader = sh.fragmentShader.replace('#include <lights_physical_fragment>', `#include <lights_physical_fragment>
+      #ifdef USE_SHEEN
+      material.sheenColor *= 1.0 - yInk;
+      #endif`);
+    if (UP.debugShaders) { mat.userData.vs = sh.vertexShader; mat.userData.fs = sh.fragmentShader; mat.userData.un = Object.keys(sh.uniforms); }
+  };
+  mat.customProgramCacheKey = () => 'yk-' + (hook ? hook.key || hook.toString().length : 0) + '-' + (params.name || '');
+  YK.mats.push(mat);
+  return mat;
+}
+
+// ---------------------------------------------------------------- surfaces
+// A grid surface f(u, v, out) over [0,1]², closed in u if `wrap`. Normals from the grid.
+function ykGrid(nu, nv, f, wrap) {
+  const P = [], UV = [], I = [], o = new T.Vector3();
+  for (let j = 0; j <= nv; j++) for (let i = 0; i <= nu; i++) { f(i / nu, j / nv, o); P.push(o.x, o.y, o.z); UV.push(i / nu, j / nv); }
+  for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) {
+    const a = j * (nu + 1) + i, b = a + 1, c = a + nu + 1, d = c + 1;
+    I.push(a, b, d, a, d, c);
+  }
+  const g = new T.BufferGeometry();
+  g.setAttribute('position', new T.Float32BufferAttribute(P, 3));
+  g.setAttribute('uv', new T.Float32BufferAttribute(UV, 2));
+  g.setIndex(I); g.computeVertexNormals();
+  if (wrap) {             // the seam: the first and last columns are the same points; give them one normal
+    const n = g.attributes.normal;
+    for (let j = 0; j <= nv; j++) {
+      const a = j * (nu + 1), b = a + nu;
+      const x = n.getX(a) + n.getX(b), y = n.getY(a) + n.getY(b), z = n.getZ(a) + n.getZ(b), l = Math.hypot(x, y, z) || 1;
+      n.setXYZ(a, x / l, y / l, z / l); n.setXYZ(b, x / l, y / l, z / l);
+    }
+  }
+  return g;
+}
+// Catmull-Rom through a table at x
+function ykTable(X, Y, x) {
+  if (x <= X[0]) return Y[0];
+  if (x >= X[X.length - 1]) return Y[Y.length - 1];
+  let i = 0; while (x > X[i + 1]) i++;
+  const t = (x - X[i]) / (X[i + 1] - X[i]);
+  const y0 = Y[Math.max(0, i - 1)], y1 = Y[i], y2 = Y[i + 1], y3 = Y[Math.min(Y.length - 1, i + 2)];
+  return 0.5 * ((2 * y1) + (-y0 + y2) * t + (2 * y0 - 5 * y1 + 4 * y2 - y3) * t * t + (-y0 + 3 * y1 - 3 * y2 + y3) * t * t * t);
+}
+
+// The kimono's shape: half-width, half-depth and forward shift at each height
+const YK_PY = [0.00, 0.06, 0.20, 0.45, 0.70, 0.86, 0.97, 1.03, 1.15, 1.21, 1.28, 1.35, 1.40, 1.435, 1.462, 1.478];
+const YK_PA = [0.330, 0.300, 0.262, 0.238, 0.232, 0.236, 0.212, 0.196, 0.196, 0.203, 0.207, 0.204, 0.188, 0.142, 0.088, 0.060];
+const YK_PB = [0.290, 0.255, 0.212, 0.180, 0.168, 0.168, 0.152, 0.140, 0.142, 0.150, 0.160, 0.150, 0.128, 0.098, 0.072, 0.058];
+const YK_PZ = [-0.04, -0.03, -0.015, -0.005, 0, 0, 0, 0, 0, 0.004, 0.010, 0.004, -0.004, -0.006, -0.004, -0.002];
+
+// where the lapped edge of the left panel runs, by height (angle from the front, + toward her left)
+function ykEdge(y) {
+  if (y < 0.97) return -0.30 - 0.12 * (1 - y / 0.97) ** 2;
+  if (y < 1.21) return lerp(-0.30, -0.42, smooth(0.97, 1.21, y));
+  return lerp(-0.42, 0.55, smooth(1.21, 1.462, y));
+}
+// a point of the kimono at angle th (0 = front) and height y, pushed out by `out`
+function ykBodyAt(th, y, out, o) {
+  const a = ykTable(YK_PY, YK_PA, y), b = ykTable(YK_PY, YK_PB, y), zo = ykTable(YK_PY, YK_PZ, y);
+  let r = 1;
+  // folds: the drape deepens toward the hem; a few creases above the sash
+  const hem = smooth(0.97, 0.15, y) * (1 + 1.4 * smooth(0.35, 0.0, y));
+  r += hem * (0.034 * Math.sin(7 * th + 1.3 + 0.8 * y) + 0.022 * Math.sin(11 * th + 0.4 + 2.2 * y) + 0.012 * Math.sin(17 * th + 6 * y));
+  r += (y > 1.0 ? 0.008 * Math.sin(9 * th + 10 * y) * smooth(1.0, 1.1, y) * smooth(1.45, 1.3, y) : 0);
+  // the lapped edge: a lip on the outer panel
+  const e = ykEdge(y), de = wrapPi(th - e);
+  if (de > 0) r += 0.028 * smooth(0.0, 0.04, de) * (1 - smooth(0.25, 0.7, de)) * smooth(1.46, 1.40, y);
+  // the padded hem rolls outward a little
+  r += 0.05 * smooth(0.04, 0.0, y);
+  r += out;
+  let x = a * r * Math.sin(th), z = b * r * Math.cos(th) + zo, yy = y;
+  // the train: the back of the hem spreads out behind her and lies on the snow
+  const back = smooth(-0.15, -0.9, Math.cos(th)), low = y < 0.34 ? (1 - y / 0.34) ** 2 : 0, k = back * low;
+  if (k > 0) {
+    z -= 0.62 * Math.pow(k, 1.1); x *= 1 + 0.32 * k;
+    yy = y * (1 - 0.88 * k) + 0.018 * k * Math.sin(z * 14 + th * 5) * smooth(0.0, 0.06, y);
+  }
+  o.set(x, Math.max(yy, 0.004), z);
+  return o;
+}
+
+function ykKimono() {
+  const g = ykGrid(120, 100, (u, v, o) => ykBodyAt(u * TAU, v * 1.478, 0, o), true);
+  return g;
+}
+// the sash, its cord, and its bow
+function ykObi() {
+  const parts = [];
+  const band = ykGrid(96, 14, (u, v, o) => {
+    const y = lerp(0.962, 1.218, v), th = u * TAU;
+    const roll = Math.sin(v * Math.PI) ** 0.4;
+    ykBodyAt(th, y, 0.055 * roll + 0.01, o);
+  }, true);
+  parts.push(band);
+  const cord = ykGrid(96, 8, (u, v, o) => {
+    const th = u * TAU, a = v * TAU, y = 1.088 + 0.0065 * Math.sin(a);
+    ykBodyAt(th, y, 0.075 + 0.032 * (0.5 + 0.5 * Math.cos(a)), o);
+  }, true);
+  parts.push(cord);
+  // the bow: a knot and two wings at the back, two tails below
+  const knot = new T.SphereGeometry(1, 20, 14); knot.scale(0.075, 0.06, 0.045); knot.translate(0, 1.105, -0.205); parts.push(knot);
+  for (const sgn of [-1, 1]) {
+    const wing = ykGrid(24, 16, (u, v, o) => {
+      const a = u * TAU, b = (v - 0.5) * Math.PI;
+      const w = 0.2, h = 0.11 * (0.75 + 0.25 * Math.cos(u * Math.PI * 2)), d = 0.045;
+      let x = Math.cos(b) * Math.cos(a) * w * 0.5 + w * 0.5, y = Math.sin(b) * h * 0.5, z = Math.cos(b) * Math.sin(a) * d;
+      y += 0.035 * (x / w) ** 2; x *= sgn;
+      const tilt = 0.32 * sgn, cs = Math.cos(tilt), sn = Math.sin(tilt);
+      o.set(x * cs - y * sn * sgn * sgn, x * sn + y * cs, z).add(new T.Vector3(sgn * 0.03, 1.115, -0.235));
+    }, true);
+    parts.push(wing);
+    const tail = ykGrid(6, 24, (u, v, o) => {
+      const w = 0.085 + 0.03 * v, x = sgn * (0.03 + 0.04 * v) + (u - 0.5) * w, y = 1.09 - 0.36 * v;
+      const z = -0.225 - 0.03 * v - 0.02 * Math.sin(v * 3.0) + 0.006 * Math.sin(u * Math.PI);
+      o.set(x, y, z);
+    }, false);
+    parts.push(tail);
+  }
+  return ykMerge(parts);
+}
+// the collar: a band that runs up her right breast, round the back of the neck, and down over the left
+function ykCollar(width, out, lift) {
+  const path = [];
+  const pts = [[0.30, 1.285, 0.4], [-0.25, 1.38, 1], [-0.62, 1.452, 1], [-1.2, 1.474, 1], [-2.2, 1.482, 1], [Math.PI, 1.484, 1], [2.2, 1.482, 1], [1.2, 1.474, 1], [0.62, 1.452, 1], [0.25, 1.36, 1], [-0.12, 1.27, 1], [-0.42, 1.205, 1]];
+  for (const p of pts) path.push(p);
+  const N = 120, o = new T.Vector3(), o2 = new T.Vector3();
+  const at = (s) => {                            // angle, height and how much it rides out, along the band
+    const f = s * (path.length - 1), i = Math.min(path.length - 2, Math.floor(f)), t = f - i;
+    const a = path[i], b = path[i + 1], th = a[0] + wrapPi(b[0] - a[0]) * t;
+    return [th, lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+  };
+  return ykGrid(N, 4, (u, v, out3) => {
+    const [th, y, ride] = at(u);
+    const [th2, y2] = at(Math.min(1, u + 0.002));
+    ykBodyAt(th, y, out + 0.02 * ride + lift * (u > 0.5 ? 1 : 0), o);
+    ykBodyAt(th2, y2, out + 0.02 * ride, o2);
+    const tx = o2.x - o.x, ty = o2.y - o.y, tz = o2.z - o.z;
+    // across the band: in the surface, perpendicular to its run (the normal is roughly outward from the axis)
+    let nx = o.x, nz = o.z - 0.0; const nl = Math.hypot(nx, nz) || 1; nx /= nl; nz /= nl;
+    let wx = ty * nz - tz * 0, wy = tz * nx - tx * nz, wz = tx * 0 - ty * nx; const wl = Math.hypot(wx, wy, wz) || 1;
+    const k = (v - 0.5) * width / wl;
+    out3.set(o.x + wx * k + nx * 0.004 * Math.sin(v * Math.PI), o.y + wy * k, o.z + wz * k + nz * 0.004 * Math.sin(v * Math.PI));
+  }, false);
+}
+
+function ykMerge(list) {
+  let nv = 0; for (const g of list) nv += g.attributes.position.count;
+  const P = new Float32Array(nv * 3), N = new Float32Array(nv * 3), UV = new Float32Array(nv * 2), I = [];
+  let off = 0;
+  for (const g0 of list) {
+    const g = g0;
+    if (!g.attributes.normal) g.computeVertexNormals();
+    const p = g.attributes.position, n = g.attributes.normal, uv = g.attributes.uv;
+    P.set(p.array, off * 3); N.set(n.array, off * 3);
+    if (uv) UV.set(uv.array, off * 2);
+    if (g.index) for (let i = 0; i < g.index.count; i++) I.push(g.index.getX(i) + off);
+    else for (let i = 0; i < p.count; i++) I.push(i + off);
+    off += p.count;
+  }
+  const out = new T.BufferGeometry();
+  out.setAttribute('position', new T.BufferAttribute(P, 3)); out.setAttribute('normal', new T.BufferAttribute(N, 3)); out.setAttribute('uv', new T.BufferAttribute(UV, 2));
+  out.setIndex(nv > 65535 ? new T.BufferAttribute(new Uint32Array(I), 1) : new T.BufferAttribute(new Uint16Array(I), 1));
+  out.computeBoundingSphere();
+  return out;
+}
+
+// ---------------------------------------------------------------- head
+// head space: origin at the centre of the skull, +Z the way she looks
+function ykHeadAt(u, v, o) {
+  const th = u * TAU, ph = (1 - v) * Math.PI;                  // th round, ph from the top (v runs up, so the surface faces out)
+  let x = Math.sin(ph) * Math.sin(th), y = Math.cos(ph), z = Math.sin(ph) * Math.cos(th);
+  // the skull and a narrow jaw coming to a soft point
+  let X = x * 0.0755, Y = y * 0.104, Z = z * 0.093;
+  const low = smooth(0.05, -1.0, y);
+  X *= 1 - 0.30 * Math.pow(low, 1.25);
+  Z *= 1 - 0.12 * low * smooth(0, -1, z);
+  Z += 0.016 * smooth(-0.55, -0.95, y) * smooth(0.2, 0.9, z);      // the chin comes forward
+  Z -= 0.012 * smooth(0.6, 1.0, y);                                 // the crown sits back
+  // the face: bumps and hollows on the front only
+  const front = smooth(0.25, 0.75, z), fx = X, fy = Y;
+  let d = 0;
+  const g = (cx, cy, sx, sy, a) => a * Math.exp(-(((fx - cx) / sx) ** 2 + ((fy - cy) / sy) ** 2));
+  for (const s of [-1, 1]) {
+    d += g(s * 0.031, 0.013, 0.017, 0.010, -0.0062);              // the sockets
+    d += g(s * 0.029, 0.034, 0.024, 0.0075, 0.0035);              // brow
+    d += g(s * 0.047, -0.012, 0.019, 0.017, 0.0068);              // cheekbones
+    d += g(s * 0.040, -0.050, 0.014, 0.018, -0.0022);             // the hollow below the cheek
+    d += g(s * 0.0105, -0.032, 0.0055, 0.006, 0.0042);            // the wings of the nose
+  }
+  // the nose: a ridge that rises from between the eyes to a small tip
+  const nose = Math.exp(-((fx / (0.0068 + 0.004 * smooth(0.012, -0.03, fy))) ** 2)) * smooth(0.024, 0.004, fy) * smooth(-0.044, -0.03, fy);
+  d += nose * lerp(0.004, 0.0185, smooth(0.015, -0.028, fy));
+  // lips: a bowed upper and a fuller lower, the line between them sunk
+  const lipW = Math.exp(-Math.pow((fx / 0.020) ** 2, 1.4));
+  d += lipW * (0.0058 * Math.exp(-(((fy + 0.0538) / 0.0045) ** 2)) * (1 + 0.35 * Math.exp(-((fx / 0.006) ** 2)) * 0) + 0.0068 * Math.exp(-(((fy + 0.0635) / 0.0052) ** 2)));
+  d -= lipW * 0.0022 * Math.exp(-(((fy + 0.0585 - 0.0012 * Math.exp(-((fx / 0.004) ** 2))) / 0.0012) ** 2));
+  d += 0.0045 * Math.exp(-((fx / 0.016) ** 2 + ((fy + 0.088) / 0.011) ** 2));     // chin
+  d += 0.002 * Math.exp(-((fx / 0.004) ** 2 + ((fy + 0.044) / 0.004) ** 2));      // philtrum
+  Z += d * front;
+  o.set(X, Y, Z);
+  return o;
+}
+function ykHeadGeo() { return ykGrid(112, 84, ykHeadAt, true); }
+
+// the painted face: brows, a breath of shadow over the eyes, the lips, the faintest cold blush
+function ykFaceTexture() {
+  const S = 512, c = document.createElement('canvas'); c.width = c.height = S;
+  const x = c.getContext('2d');
+  x.fillStyle = '#fff'; x.fillRect(0, 0, S, S);
+  // head-space (fx, fy) → canvas: the face is 0.16 m across the texture
+  const px = (fx) => (0.5 + fx / 0.16) * S, py = (fy) => (0.5 - fy / 0.16) * S;
+  const blob = (cx, cy, rx, ry, col, a) => { const g = x.createRadialGradient(px(cx), py(cy), 0, px(cx), py(cy), rx * S / 0.16); g.addColorStop(0, col.replace('A', a)); g.addColorStop(1, col.replace('A', 0)); x.save(); x.translate(px(cx), py(cy)); x.scale(1, ry / rx); x.translate(-px(cx), -py(cy)); x.fillStyle = g; x.fillRect(0, 0, S, S); x.restore(); };
+  for (const s of [-1, 1]) {
+    blob(s * 0.034, 0.019, 0.022, 0.011, 'rgba(150,150,205,A)', 0.30);   // cool shadow on the lids
+    blob(s * 0.051, 0.010, 0.010, 0.006, 'rgba(120,110,190,A)', 0.30);   // deeper at the outer corners
+    blob(s * 0.050, -0.026, 0.020, 0.013, 'rgba(225,170,195,A)', 0.20);  // a cold blush
+    // brows: thin, high, a little arched; silver
+    x.strokeStyle = 'rgba(150,155,175,0.75)'; x.lineWidth = 3.2; x.lineCap = 'round';
+    x.beginPath(); x.moveTo(px(s * 0.012), py(0.033)); x.quadraticCurveTo(px(s * 0.030), py(0.043), px(s * 0.052), py(0.036)); x.stroke();
+  }
+  // lips: pale rose-lavender, darker at the line
+  const lip = (y0, y1, w, col) => { x.fillStyle = col; x.beginPath(); x.ellipse(px(0), py((y0 + y1) / 2), w * S / 0.16, Math.abs(y1 - y0) / 2 * S / 0.16, 0, 0, TAU); x.fill(); };
+  lip(-0.0505, -0.0585, 0.0165, 'rgba(196,148,176,0.85)');
+  lip(-0.0585, -0.0685, 0.0175, 'rgba(204,158,184,0.85)');
+  x.strokeStyle = 'rgba(120,80,110,0.8)'; x.lineWidth = 1.6; x.beginPath(); x.moveTo(px(-0.017), py(-0.0582)); x.quadraticCurveTo(px(0), py(-0.0565), px(0.017), py(-0.0582)); x.stroke();
+  const tex = new T.CanvasTexture(c); tex.colorSpace = 'srgb'; tex.anisotropy = 4;
+  return tex;
+}
+
+// ---------------------------------------------------------------- hair
+// A strand's path: from a root on the scalp, over the head, and down her back (or, for the
+// side locks, down in front of her shoulder). Returns points in body space.
+function ykStrandPath(root, side, len, rnd, pts) {
+  const hc = YK.headC, n = pts.length / 3;
+  // over the head: the root, a point lifted off the skull toward the back, the nape, then down
+  const rx = root.x, ry = root.y, rz = root.z;
+  const behind = side === 0;
+  const off = 0.012 + 0.01 * rnd();
+  for (let i = 0; i < n; i++) {
+    const t = i / (n - 1);
+    let x, y, z;
+    if (behind) {
+      // round the skull to the nape (first 25 %), then straight down the back with a slight fan
+      const a = smooth(0, 0.25, t);
+      const nx = rx * 0.9 + (rx > 0 ? 0.01 : -0.01), ny = hc[1] - 0.075, nz = hc[2] - 0.085 - off;
+      x = lerp(rx, nx, a); y = lerp(ry, ny, a); z = lerp(rz, nz, a);
+      // keep clear of the skull on the way round
+      const dx = x - hc[0], dy = y - hc[1], dz = z - hc[2], dl = Math.hypot(dx / 0.08, dy / 0.112, dz / 0.098);
+      if (dl < 1.08) { const k = 1.08 / dl; x = hc[0] + dx * k; y = hc[1] + dy * k; z = hc[2] + dz * k; }
+      const down = smooth(0.2, 1.0, t);
+      y -= down * (len - 0.0);
+      x += down * (rx * 1.6 + (rnd() - 0.5) * 0.05) * down;
+      z -= down * (0.06 + 0.07 * Math.sin(down * 2.2)) - down * down * 0.02;
+      // over the shoulders and down the back the hair lies on the kimono
+      const yb = Math.max(0.2, y), bz = ykTable(YK_PY, YK_PB, yb) + 0.02, bx = ykTable(YK_PY, YK_PA, yb);
+      if (y < 1.47) z = Math.min(z, -Math.sqrt(Math.max(0, 1 - (x / (bx + 0.04)) ** 2)) * bz - 0.006);
+    } else {
+      // side locks: from the temple down past the cheek and in front of the shoulder
+      const s = side;
+      const a = smooth(0, 0.3, t);
+      x = lerp(rx, s * 0.085, a); y = lerp(ry, hc[1] - 0.05, a); z = lerp(rz, hc[2] + 0.02, a);
+      const down = smooth(0.25, 1.0, t);
+      y -= down * len; x += down * s * (0.04 + 0.05 * down); z += down * (0.07 + 0.02 * Math.sin(down * 3));
+      if (y < 1.45) { const bz = ykTable(YK_PY, YK_PB, Math.max(0.2, y)) + 0.03; z = Math.max(z, bz * 0.55); x = s * Math.max(s * x, ykTable(YK_PY, YK_PA, Math.max(0.2, y)) * 0.55); }
+    }
+    pts[i * 3] = x; pts[i * 3 + 1] = y; pts[i * 3 + 2] = z;
+  }
+}
+
+function ykHairGeo(count) {
+  const rnd = mulberry32(7), segs = 18, hc = YK.headC;
+  const P = [], N = [], UV = [], A = [], I = [];
+  const pts = new Float32Array((segs + 1) * 3), root = new T.Vector3();
+  let vi = 0;
+  for (let k = 0; k < count; k++) {
+    // roots: most over the crown and back; a few at each temple become the side locks
+    let side = 0;
+    const r = rnd();
+    if (k < count * 0.08) side = k % 2 ? 1 : -1;
+    if (side === 0) {
+      const a = (rnd() - 0.5) * 2.6 + Math.PI, el = lerp(0.15, 1.45, Math.sqrt(rnd()));        // round the back and over the top
+      root.set(hc[0] + Math.sin(a) * Math.cos(el) * 0.079, hc[1] + Math.sin(el) * 0.110 - 0.01, hc[2] + Math.cos(a) * Math.cos(el) * 0.096);
+      if (root.y > hc[1] + 0.07) root.z = Math.min(root.z, hc[2] + 0.05);
+    } else root.set(hc[0] + side * (0.068 + 0.006 * r), hc[1] + 0.035 + 0.03 * rnd(), hc[2] + 0.02 + 0.02 * rnd());
+    const len = side === 0 ? lerp(0.78, 1.0, rnd()) : lerp(0.38, 0.55, rnd());
+    ykStrandPath(root, side, len, rnd, pts);
+    const w0 = side === 0 ? lerp(0.020, 0.032, rnd()) : lerp(0.011, 0.017, rnd()), seed = rnd();
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs, j = Math.min(segs - 1, i);
+      const tx = pts[(j + 1) * 3] - pts[j * 3], ty = pts[(j + 1) * 3 + 1] - pts[j * 3 + 1], tz = pts[(j + 1) * 3 + 2] - pts[j * 3 + 2];
+      // the ribbon lies flat to the back: across it is horizontal, perpendicular to its run
+      let wx = -tz, wz = tx; const wl = Math.hypot(wx, wz) || 1; wx /= wl; wz /= wl;
+      if (Math.abs(ty) > 0.9 * Math.hypot(tx, ty, tz)) {
+        // running down: across is round the body
+        const cx = pts[i * 3], cz = pts[i * 3 + 2]; const l = Math.hypot(cx, cz) || 1; wx = -cz / l; wz = cx / l;
+      }
+      const w = w0 * (1 - 0.65 * t * t);
+      for (const e of [-1, 1]) {
+        P.push(pts[i * 3] + wx * w * 0.5 * e, pts[i * 3 + 1], pts[i * 3 + 2] + wz * w * 0.5 * e);
+        // the normal points away from her axis
+        const nx = pts[i * 3], nz = pts[i * 3 + 2] + 0.03, nl = Math.hypot(nx, nz) || 1;
+        N.push(nx / nl, 0.1, nz / nl);
+        UV.push(e < 0 ? 0 : 1, t);
+        A.push(seed, side, t, w0);
+      }
+      if (i < segs) { const a = vi + i * 2; I.push(a, a + 1, a + 3, a, a + 3, a + 2); }
+    }
+    vi += (segs + 1) * 2;
+  }
+  // the hime cut: blunt bangs across the brow, and side locks cut straight at the jaw. These ride wholly with the head.
+  const hc2 = YK.headC, cut = (list, segs2, w0, seed, at) => {
+    for (let i = 0; i <= segs2; i++) {
+      const t = i / segs2, q = at(t), q2 = at(Math.min(1, t + 1 / segs2));
+      let wx = -(q2[2] - q[2]), wz = q2[0] - q[0]; const wl = Math.hypot(wx, wz);
+      if (wl < 1e-5 || Math.abs(q2[1] - q[1]) > 0.9 * Math.hypot(q2[0] - q[0], q2[1] - q[1], q2[2] - q[2])) { const cx = q[0] - hc2[0], cz = q[2] - hc2[2], l = Math.hypot(cx, cz) || 1; wx = -cz / l; wz = cx / l; } else { wx /= wl; wz /= wl; }
+      for (const e of [-1, 1]) {
+        P.push(q[0] + wx * w0 * 0.5 * e, q[1], q[2] + wz * w0 * 0.5 * e);
+        const nx = q[0] - hc2[0], nz = q[2] - hc2[2] + 0.01, nl = Math.hypot(nx, nz) || 1; N.push(nx / nl, 0.15, nz / nl);
+        UV.push(e < 0 ? 0 : 1, t); A.push(seed, 2, t, w0);
+      }
+      if (i < segs2) { const a = vi + i * 2; I.push(a, a + 1, a + 3, a, a + 3, a + 2); }
+    }
+    vi += (segs2 + 1) * 2;
+  };
+  const skull = (x, y, z, out) => {                         // push a point out to just over the skull
+    const dx = x - hc2[0], dy = y - hc2[1], dz = z - hc2[2], dl = Math.hypot(dx / 0.081, dy / 0.113, dz / 0.099);
+    const k = dl < out ? out / dl : 1; return [hc2[0] + dx * k, hc2[1] + dy * k, hc2[2] + dz * k];
+  };
+  const nB = 34;
+  for (let b = 0; b < nB; b++) {
+    const u = (b / (nB - 1)) * 2 - 1, ax = u * 1.05;                 // across the brow, temple to temple
+    const r0 = skull(hc2[0] + Math.sin(ax) * 0.06, hc2[1] + 0.088 - 0.02 * u * u, hc2[2] + Math.cos(ax) * 0.05, 1.07);
+    const endY = hc2[1] + 0.036 + 0.003 * Math.sin(b * 2.1);           // cut straight just above the brows
+    cut(null, 8, 0.016 + 0.004 * rnd(), rnd(), (t) => {
+      const y = lerp(r0[1], endY, t);
+      const f = Math.sin(ax), zf = Math.cos(ax);
+      const p = skull(hc2[0] + f * 0.074 * (0.95 + 0.05 * t), y, hc2[2] + zf * 0.07 + 0.02 * t, 1.085 + 0.025 * t);
+      return [lerp(r0[0], p[0], smooth(0, 0.35, t)), y, lerp(r0[2], p[2], smooth(0, 0.35, t))];
+    });
+  }
+  for (const sd of [-1, 1]) for (let b = 0; b < 16; b++) {
+    const f = b / 15, ax = sd * (1.05 + 0.5 * f);
+    const r0 = skull(hc2[0] + Math.sin(ax) * 0.07, hc2[1] + 0.06, hc2[2] + Math.cos(ax) * 0.06, 1.07);
+    const endY = hc2[1] - 0.088 + 0.004 * Math.sin(b * 1.7);           // cut straight at the jaw
+    cut(null, 10, 0.018 + 0.005 * rnd(), rnd(), (t) => {
+      const y = lerp(r0[1], endY, t);
+      const p = skull(hc2[0] + Math.sin(ax) * 0.085, y, hc2[2] + Math.cos(ax) * 0.075, 1.09 + 0.02 * f);
+      return [lerp(r0[0], p[0], smooth(0, 0.25, t)), y, lerp(r0[2], p[2], smooth(0, 0.25, t))];
+    });
+  }
+  const g = new T.BufferGeometry();
+  g.setAttribute('position', new T.Float32BufferAttribute(P, 3)); g.setAttribute('normal', new T.Float32BufferAttribute(N, 3));
+  g.setAttribute('uv', new T.Float32BufferAttribute(UV, 2)); g.setAttribute('aStrand', new T.Float32BufferAttribute(A, 4));
+  g.setIndex(vi > 65535 ? new T.BufferAttribute(new Uint32Array(I), 1) : new T.BufferAttribute(new Uint16Array(I), 1));
+  g.computeBoundingSphere(); g.boundingSphere.radius += 1.0;
+  return g;
+}
+// the hair over the skull: the head's own shape a little larger, only where hair grows
+function ykScalpGeo() {
+  const g = ykGrid(72, 44, (u, v, o) => {
+    ykHeadAt(u, 0.22 + v * 0.78, o);
+    const th = u * TAU, front = Math.cos(th);
+    const k = 1.075 + 0.02 * smooth(0.3, -0.6, front);
+    o.multiplyScalar(k);
+    o.z -= 0.004;
+  }, true);
+  // cut away the face: keep what is above the hairline or behind the ears
+  const p = g.attributes.position, idx = g.index, keep = [];
+  const hairline = (x, y, z) => z < 0.035 || y > 0.058 - 0.75 * x * x / 0.0049 * 0.025 + (Math.abs(x) > 0.055 ? -0.05 : 0);
+  for (let i = 0; i < idx.count; i += 3) {
+    const a = idx.getX(i), b = idx.getX(i + 1), c = idx.getX(i + 2);
+    let ok = true;
+    for (const q of [a, b, c]) if (!hairline(p.getX(q), p.getY(q), p.getZ(q))) ok = false;
+    if (ok) keep.push(a, b, c);
+  }
+  g.setIndex(keep);
+  return g;
+}
+
+// ---------------------------------------------------------------- sleeves
+// The geometry holds only where each vertex is on the sleeve: along the arm (s), how far down it hangs (h),
+// and which side (front +1, back -1). The vertex shader hangs it from the arm.
+function ykSleeveGeo() {
+  const ns = 28, nh = 26, P = [], A = [], I = [];
+  let base = 0;
+  for (const side of [1, -1]) {
+    for (let j = 0; j <= nh; j++) for (let i = 0; i <= ns; i++) { P.push(0, 0, 0); A.push(i / ns, j / nh, side, 0); }
+    for (let j = 0; j < nh; j++) for (let i = 0; i < ns; i++) {
+      const a = base + j * (ns + 1) + i, b = a + 1, c = a + ns + 1, d = c + 1;
+      if (side > 0) I.push(a, b, d, a, d, c); else I.push(a, d, b, a, c, d);
+    }
+    base += (ns + 1) * (nh + 1);
+  }
+  // the bottom seam: one strip joining the two panels' lower edges
+  const g = new T.BufferGeometry();
+  g.setAttribute('position', new T.Float32BufferAttribute(P, 3)); g.setAttribute('aSl', new T.Float32BufferAttribute(A, 4));
+  g.setIndex(I);
+  g.boundingSphere = new T.Sphere(new T.Vector3(0, 1.0, 0), 2.5);
+  return g;
+}
+const YK_SLEEVE_GLSL = /* glsl */ `
+  attribute vec4 aSl;
+  uniform float uSide;               // +1 her left arm, -1 her right
+  vec3 armAt(float s, vec3 S, vec3 E, vec3 W) {
+    float l1 = length(E - S), l2 = length(W - E), L = l1 + l2 + 0.03;
+    float d = s * L;
+    if (d < l1) return mix(S, E, d / l1);
+    vec3 f = normalize(W - E);
+    return E + f * (d - l1);
+  }
+  vec3 sleeveAt(float s, float h, float side, vec3 S, vec3 E, vec3 W) {
+    // a raised arm lets the cloth slide down toward the shoulder
+    float raiseK = smoothstep(0.25, 0.85, dot(normalize(W - S), vec3(0.0, 1.0, 0.0)));
+    float sa = s * (1.0 - 0.62 * raiseK);
+    vec3 a = armAt(sa, S, E, W);
+    vec3 a2 = armAt(min(sa + 0.02, 1.0), S, E, W) - armAt(max(sa - 0.02, 0.0), S, E, W);
+    vec3 dir = normalize(a2 + vec3(0.0, 1e-4, 0.0));
+    vec3 up = vec3(0.0, 1.0, 0.0) - dir * dot(vec3(0.0, 1.0, 0.0), dir);
+    if (dot(up, up) < 0.04) up = vec3(0.0, 0.0, 1.0) - dir * dot(vec3(0.0, 0.0, 1.0), dir);
+    up = normalize(up);
+    vec3 acr = normalize(cross(dir, up)) * uSide;       // toward the front of her
+    float rArm = mix(0.040, 0.064, smoothstep(0.0, 0.18, s));
+    float hw = 0.12;
+    float W0 = 0.56;                                     // the sleeve's width along the arm
+    float dOut = (1.0 - s) * W0, dIn = s * W0;
+    float depth = mix(0.80, 0.86, s);
+    vec3 p;
+    if (h < hw) {
+      float ang = (h / hw) * 1.5708;
+      p = a + up * cos(ang) * rArm + acr * side * sin(ang) * rArm;
+    } else {
+      float hh = (h - hw) / (1.0 - hw);
+      // round corners at the bottom: wide at the cuff end, small at the inner end
+      float rc = 0.16, ri = 0.05, cut = 0.0;
+      if (dOut < rc) cut = max(cut, rc - sqrt(max(0.0, rc * rc - (rc - dOut) * (rc - dOut))));
+      if (dIn < ri) cut = max(cut, ri - sqrt(max(0.0, ri * ri - (ri - dIn) * (ri - dIn))));
+      float len = depth - hw * 0.5 - cut * smoothstep(0.55, 1.0, hh);
+      vec3 top = a + acr * side * rArm;
+      // the panels part over the arm and close at the seam, with a belly of air between
+      float sep = rArm * (1.0 - smoothstep(0.0, 0.7, hh)) + 0.010 + 0.034 * sin(3.1416 * hh) * (1.0 - 0.4 * hh);
+      vec3 down = vec3(0.0, -1.0, 0.0);
+      float sw = hh * hh;
+      vec3 outw = normalize(vec3(top.x, 0.0, top.z) + vec3(0.0001));
+      down += sw * (uWind * 0.04 + vec3(sin(uTime * 1.3 + s * 3.0 + uSide), 0.0, cos(uTime * 1.1 + s * 2.0)) * 0.06);
+      // in the fire the cloth billows: it lifts and ripples like a flame, but it does not stand up stiff
+      float bill = sin(uTime * 4.2 + s * 6.0 - hh * 4.0) * 0.5 + sin(uTime * 6.3 + s * 11.0 + hh * 3.0) * 0.3;
+      down += uFloat * sw * (outw * (0.30 + 0.25 * bill) + vec3(0.0, 0.42 + 0.3 * bill, 0.0));
+      down = normalize(down);
+      p = top + acr * side * (sep - rArm) + down * hh * len;
+      // folds in the hanging cloth, deepening toward the hem
+      float fold = sin(s * 24.0 + hh * 2.2 + uSide) * 0.6 + sin(s * 41.0 - hh * 1.3) * 0.4;
+      p += acr * side * fold * 0.011 * (0.25 + 0.75 * hh);
+    }
+    return p;
+  }`;
+
+// ---------------------------------------------------------------- hands
+// A slim hand as capsules; the same vertices in three poses, so the poses blend as morphs.
+// Hand space: the wrist at the origin, fingers along +Y, the palm facing −Z, the thumb toward +X.
+function ykHandPose(pose) {
+  const parts = [];
+  const cap = (a, b, r0, r1) => {
+    const d = new T.Vector3().subVectors(b, a), L = d.length();
+    const g = new T.CylinderGeometry(r1, r0, L, 9, 1, false); g.translate(0, L / 2, 0);
+    const q = new T.Quaternion().setFromUnitVectors(new T.Vector3(0, 1, 0), d.clone().normalize()); g.applyQuaternion(q); g.translate(a.x, a.y, a.z);
+    parts.push(g);
+    const s = new T.SphereGeometry(r1, 9, 6); s.translate(b.x, b.y, b.z); parts.push(s);
+  };
+  const palm = new T.SphereGeometry(1, 14, 10); palm.scale(0.036, 0.046, 0.0125); palm.translate(0, 0.044, 0); parts.push(palm);
+  const fingers = [[0.024, 0.040], [0.009, 0.046], [-0.007, 0.044], [-0.021, 0.036]];
+  const curl = pose === 0 ? [0.35, 0.45, 0.4] : pose === 1 ? [0.05, 0.08, 0.06] : [0.9, 1.1, 0.8];
+  const spread = pose === 1 ? 0.12 : 0.03;
+  fingers.forEach((f, i) => {
+    const len = f[1], base = new T.Vector3(f[0] * 0.9, 0.086, 0);
+    let dir = new T.Vector3(Math.sin((i - 1.5) * spread), Math.cos((i - 1.5) * spread), 0), p = base.clone();
+    const segs = [len * 0.45, len * 0.33, len * 0.26];
+    for (let k = 0; k < 3; k++) {
+      dir.applyAxisAngle(new T.Vector3(1, 0, 0), -curl[k]);
+      const q = p.clone().addScaledVector(dir, segs[k]);
+      cap(p, q, 0.0068 - k * 0.0011, 0.0058 - k * 0.0011);
+      p = q;
+    }
+  });
+  // the thumb
+  let p = new T.Vector3(0.03, 0.03, -0.006), dir = new T.Vector3(0.55, 0.8, pose === 2 ? -0.5 : -0.25).normalize();
+  for (let k = 0; k < 3; k++) {
+    const q = p.clone().addScaledVector(dir, [0.026, 0.022, 0.018][k]); cap(p, q, 0.0078 - k * 0.0012, 0.0066 - k * 0.0012); p = q;
+    dir.applyAxisAngle(new T.Vector3(0, 1, 0), pose === 1 ? 0.05 : -0.25);
+  }
+  const g = ykMerge(parts.map((x) => x.toNonIndexed()));
+  return g;
+}
+function ykHandGeo() {
+  const g0 = ykHandPose(0), g1 = ykHandPose(1), g2 = ykHandPose(2);
+  g0.morphAttributes.position = [g1.attributes.position, g2.attributes.position];
+  g0.morphAttributes.normal = [g1.attributes.normal, g2.attributes.normal];
+  return g0;
+}
+
+// ---------------------------------------------------------------- build
+function setupYuki() {
+  YK.u = ykUniforms();
+  const group = new T.Group(); group.name = 'violet-yuki';
+  const pivot = new T.Group(); group.add(pivot);              // everything of her: lifts, turns and breathes as one
+  YK.group = group; YK.pivot = pivot;
+
+  // --- silk: white with a woven pattern in its sheen, a breath of ice-blue toward the hem,
+  //     silver snowflakes embroidered low on the skirt; the ink comes through all of it
+  const silk = ykMaterial({ name: 'silk', color: 0xf1f2f7, roughness: 0.55, metalness: 0, sheen: 1, sheenRoughness: 0.42, sheenColor: new T.Color(0.86, 0.9, 1.0), side: 2 /* double-sided */, envMapIntensity: 0.9 }, (sh) => {
+    sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+      // the train and hem stir in the wind, and lift off the snow when she rises
+      float lowY = 1.0 - smoothstep(0.0, 0.5, transformed.y);
+      float backK = smoothstep(-0.05, -0.6, transformed.z);
+      transformed.x += lowY * lowY * (0.012 * sin(uTime * 1.7 + transformed.z * 6.0) + uWind.x * 0.004) * (1.0 + 4.0 * uFloat);
+      transformed.z += lowY * lowY * 0.010 * sin(uTime * 1.3 + transformed.x * 7.0) * (1.0 + 4.0 * uFloat);
+      transformed.y += lowY * lowY * backK * uFloat * (0.16 + 0.05 * sin(uTime * 3.0 + transformed.z * 5.0 + transformed.x * 4.0));
+      vObj = transformed; vObjN = objectNormal;`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+      // the white: a twill weave and a damask of snow rings, seen only as the sheen turns on them
+      float th = atan(vObj.x, vObj.z);
+      vec2 wp = vec2(th * 0.24, vObj.y);
+      vec2 cell = floor(wp * 7.0), fc = fract(wp * 7.0) - 0.5;
+      float ring = abs(length(fc + 0.12 * (vec2(ykH(vec3(cell, 1.0)), ykH(vec3(cell, 2.0))) - 0.5)) - 0.3);
+      float damask = 1.0 - smoothstep(0.02, 0.05, ring);
+      float twill = 0.5 + 0.5 * sin((vObj.y * 900.0 + th * 140.0));
+      // ice-blue rising from the hem
+      float bok = smoothstep(0.55, 0.0, vObj.y);
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.70, 0.80, 0.97), bok * 0.55);
+      // embroidered snowflakes on the skirt: silver thread
+      vec2 fp = vec2(th * 0.34, vObj.y) * 3.2;
+      vec2 fcell = floor(fp), ff = fract(fp) - 0.5 + 0.18 * (vec2(ykH(vec3(fcell, 3.0)), ykH(vec3(fcell, 4.0))) - 0.5);
+      float fsz = mix(0.30, 0.45, ykH(vec3(fcell, 5.0)));
+      float flake = ykFlake(ff / fsz) * step(ykH(vec3(fcell, 6.0)), 0.75) * smoothstep(0.95, 0.35, vObj.y);
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.80, 0.84, 0.92), flake * 0.8);
+      // the ink: up from the hem, down from the collar, in veins everywhere, and the flakes first
+      float n = ykF(vObj * 6.0);
+      float rise = smoothstep(uCorrupt * 1.15 - 0.12, uCorrupt * 1.15, 1.0 - vObj.y / 1.5 + (n - 0.5) * 0.35);
+      float vein = ykVein(vObj * vec3(3.2, 2.0, 3.2), 0.07 + 0.03 * uCorrupt) * smoothstep(0.15, 0.55, uCorrupt);
+      float ink = clamp(max(rise * smoothstep(0.0, 0.25, uCorrupt), vein * smoothstep(0.3, 0.9, uCorrupt + (n - 0.5) * 0.4)), 0.0, 1.0);
+      ink = max(ink, flake * smoothstep(0.05, 0.3, uCorrupt));
+      float inkEdge = ink * (1.0 - smoothstep(0.55, 1.0, ink));
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.008, 0.006, 0.012), ink);
+      float yInk = ink; float yVein = vein; float yDamask = damask; float yTwill = twill; float yFlake = flake;`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+      roughnessFactor = mix(roughnessFactor, 0.38, yDamask * 0.6) * (0.92 + 0.08 * yTwill);
+      roughnessFactor = mix(roughnessFactor, 0.25, yFlake * 0.7);
+      roughnessFactor = mix(roughnessFactor, 0.16, yInk);`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+      // a thread of fire in the veins once she burns, flickering along them
+      totalEmissiveRadiance += uFire * uFireGlow * yVein * yInk * (0.55 + 0.45 * ykN(vObj * 9.0 + vec3(0.0, -uTime * 1.6, 0.0))) * 2.2;
+      // she gives a little light of her own: snow at night, cold and faint, brighter at the edges
+      float rimS = pow(1.0 - abs(dot(normalize(vNormal), normalize(vViewPosition))), 2.0);
+      totalEmissiveRadiance += vec3(0.055, 0.065, 0.10) * (0.55 + 0.9 * rimS) * (1.0 - yInk);`);
+  });
+  const obiMat = ykMaterial({ name: 'obi', glow: [0.035, 0.042, 0.065], color: 0xd9e2f2, roughness: 0.42, metalness: 0.15, sheen: 1, sheenRoughness: 0.35, sheenColor: new T.Color(0.75, 0.82, 1.0), clearcoat: 0.15, envMapIntensity: 1.0, side: 2 /* double-sided */ }, (sh) => {
+    sh.fragmentShader = sh.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+      // brocade: a lattice of silver lozenges
+      float th = atan(vObj.x, vObj.z);
+      vec2 q = vec2(th * 0.2 * 18.0, vObj.y * 60.0);
+      vec2 d = abs(fract(vec2(q.x + q.y, q.x - q.y) * 0.5) - 0.5);
+      float lat = 1.0 - smoothstep(0.03, 0.07, min(d.x, d.y));
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.95, 0.97, 1.0), lat * 0.5);
+      float n = ykF(vObj * 9.0);
+      float ink = smoothstep(0.15, 0.6, uCorrupt) * max(lat, smoothstep(0.62, 0.7, n + uCorrupt * 0.25));
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.01, 0.008, 0.014), ink);
+      float yLat = lat; float yInk = ink;`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <metalnessmap_fragment>', `#include <metalnessmap_fragment>
+      metalnessFactor = mix(metalnessFactor, 0.85, yLat * (1.0 - yInk));`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+      totalEmissiveRadiance += uFire * uFireGlow * yLat * yInk * 1.4;`);
+  });
+  const collarIce = ykMaterial({ name: 'collar2', glow: [0.03, 0.045, 0.08], color: 0xc8d7ef, roughness: 0.45, sheen: 1, sheenColor: new T.Color(0.8, 0.9, 1), side: 2 /* double-sided */ });
+  const skin = ykMaterial({ name: 'skin', color: 0xf7f2f2, roughness: 0.42, metalness: 0, sheen: 0.35, sheenRoughness: 0.6, sheenColor: new T.Color(0.75, 0.82, 1.0), map: ykFaceTexture() }, (sh) => {
+    sh.vertexShader = sh.vertexShader.replace('#include <uv_vertex>', `#include <uv_vertex>
+      #ifdef USE_MAP
+      vMapUv = vec2(0.5 + position.x / 0.16, 0.5 + position.y / 0.16);
+      #endif`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <map_fragment>', `
+      #ifdef USE_MAP
+      vec4 sampledDiffuseColor = texture2D(map, vMapUv);
+      float faceMask = smoothstep(0.02, 0.06, vObjN.z) * step(abs(vObj.x), 0.08);
+      diffuseColor.rgb *= mix(vec3(1.0), sampledDiffuseColor.rgb, faceMask);
+      #endif`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+      // black from her eyes: two lines down the cheeks, then veins over the face and neck
+      float isHead = step(1.45, vObj.y + 10.0 * step(0.5, uEyeBlack * 0.0));
+      vec3 hp = vObj;
+      float tearX = abs(abs(hp.x) - 0.031 - 0.004 * sin(hp.y * 160.0)) ;
+      float tear = (1.0 - smoothstep(0.0015, 0.0045, tearX)) * smoothstep(0.012, 0.0, hp.y) * smoothstep(-0.03 - 0.09 * uCorrupt, -0.02 - 0.09 * uCorrupt + 0.02, hp.y) * step(0.0, hp.z);
+      float vein = ykVein(hp * 38.0, 0.04) * smoothstep(0.35, 1.0, uCorrupt) * smoothstep(0.05, 0.0, abs(hp.y + 0.02 - 0.05 * sin(hp.x * 20.0)) - 0.04 * uCorrupt);
+      vec2 lq = vec2(hp.x / 0.0185, (hp.y + 0.0588) / 0.0092);
+      float lips = (1.0 - smoothstep(0.85, 1.05, length(lq * vec2(1.0, 1.0 + 0.25 * lq.x * lq.x)))) * step(0.06, hp.z);
+      float ink = clamp(tear * uEyeBlack + vein * 0.85 + lips * smoothstep(0.2, 0.6, uCorrupt), 0.0, 1.0);
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.01, 0.008, 0.014), ink);
+      float yInk = ink;
+      // the eyes, painted into their hollows: lids that open and close, an ice-grey iris, a lash line with a lifted wing
+      float yEye = 0.0;
+      if (hp.z > 0.045 && abs(hp.y - 0.012) < 0.02) {
+        for (int k = 0; k < 2; k++) {
+          float side = k == 0 ? -1.0 : 1.0;
+          vec2 q = hp.xy - vec2(side * 0.0318, 0.0128); q.x *= side;
+          float s = q.x / 0.0142, w = max(0.0, 1.0 - s * s);
+          float tilt = 0.0024 * s;
+          float yU = tilt + (0.0012 + 0.0068 * uLid) * pow(w, 0.7) - 0.0006;
+          float yL = tilt - 0.0040 * pow(w, 0.85) * (0.45 + 0.55 * uLid) - 0.0006;
+          float aa = fwidth(q.y) * 1.3 + 2e-5;
+          float inX = 1.0 - smoothstep(0.93, 1.0, abs(s));
+          float inside = smoothstep(yL - aa, yL + aa, q.y) * (1.0 - smoothstep(yU - aa, yU + aa, q.y)) * inX;
+          vec2 ic = vec2(uGaze.x * 0.0032 * side, -0.0003 + uGaze.y * 0.002);
+          float ir = length(q - ic);
+          float iris = 1.0 - smoothstep(0.0054 - aa, 0.0054 + aa, ir);
+          float pupil = 1.0 - smoothstep(0.0019 - aa, 0.0019 + aa, ir);
+          vec3 sclera = vec3(0.93, 0.95, 1.0) * (0.68 + 0.32 * smoothstep(yU, yU - 0.0045, q.y));
+          float ang = atan(q.y - ic.y, q.x - ic.x);
+          vec3 irisC = mix(vec3(0.42, 0.52, 0.68), vec3(0.80, 0.88, 0.97), smoothstep(0.0015, 0.0052, ir)) * (0.82 + 0.18 * sin(ang * 26.0 + ir * 900.0));
+          irisC *= 0.75 + 0.25 * smoothstep(yU, yU - 0.003, q.y);
+          vec3 ec = mix(sclera, irisC, iris);
+          ec = mix(ec, vec3(0.02, 0.025, 0.04), pupil);
+          float hl = 1.0 - smoothstep(0.0005, 0.0010, length(q - ic - vec2(0.0016, 0.0016)));
+          ec += hl * 0.9;
+          // the black, from the pupil out until it fills the eye
+          float blk = 1.0 - smoothstep(uEyeBlack * 0.017 - 0.001, uEyeBlack * 0.017, ir);
+          ec = mix(ec, vec3(0.0012, 0.0012, 0.002) + hl * 0.5 * uEyeBlack, clamp(blk + step(0.97, uEyeBlack), 0.0, 1.0));
+          diffuseColor.rgb = mix(diffuseColor.rgb, ec, inside);
+          // lash line along the upper lid, a fringe of lashes above it, and a wing at the outer corner
+          float dU = q.y - yU;
+          float line = (1.0 - smoothstep(0.0004, 0.0009 + 0.0007 * w, abs(dU))) * inX;
+          float fringe = (1.0 - smoothstep(0.0, 0.0024 * (0.5 + 0.5 * w), dU)) * step(0.0, dU) * (0.55 + 0.45 * sin(s * 70.0)) * inX * (0.4 + 0.6 * uLid);
+          float wingT = clamp((q.x - 0.0125) / 0.0055, 0.0, 1.0);
+          float wing = (1.0 - smoothstep(0.0003, 0.0009 * (1.0 - wingT) + 0.0002, abs(q.y - (tilt + 0.0024 + 0.0035 * wingT)))) * step(0.0125, q.x) * step(q.x, 0.018);
+          float lower = (1.0 - smoothstep(0.0002, 0.0006, abs(q.y - yL))) * inX * 0.35;
+          float lash = clamp(max(max(line, fringe * 0.8), max(wing, lower)), 0.0, 1.0);
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.07, 0.07, 0.11), lash);
+          yEye = max(yEye, inside);
+        }
+      }`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+      roughnessFactor = mix(mix(roughnessFactor, 0.2, yInk), 0.08, yEye);`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+      // the cold light under her skin: she glows faintly where it is thin
+      float rim = pow(1.0 - clamp(dot(normalize(vNormal), normalize(vViewPosition)), 0.0, 1.0), 2.5);
+      totalEmissiveRadiance += vec3(0.05, 0.07, 0.12) * (0.4 + rim) * (1.0 - yInk);`);
+  });
+  skin.userData.headSpace = true;
+  const handSkin = ykMaterial({ name: 'hand', glow: [0.05, 0.06, 0.09], color: 0xf4eff1, roughness: 0.45, sheen: 0.3, sheenColor: new T.Color(0.75, 0.82, 1.0) }, (sh) => {
+    sh.fragmentShader = sh.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+      // fingertips dipped in ink, the black running back up the fingers as she turns
+      float ink = smoothstep(0.17 - 0.12 * uCorrupt, 0.18 - 0.12 * uCorrupt, vObj.y + 0.0) * smoothstep(0.1, 0.3, uCorrupt);
+      ink = max(ink, ykVein(vObj * 70.0, 0.05) * smoothstep(0.5, 1.0, uCorrupt));
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.01, 0.008, 0.014), ink);`);
+    sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n vObj = transformed; vObjN = objectNormal;');
+  });
+  const hairMat = ykMaterial({ name: 'hair', glow: [0.045, 0.055, 0.085], color: 0xf2f4fa, roughness: 0.35, metalness: 0, sheen: 1, sheenRoughness: 0.3, sheenColor: new T.Color(0.75, 0.85, 1.0), side: 2 /* double-sided */, alphaTest: 0.5, envMapIntensity: 0.8 }, (sh) => {
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', `#include <common>
+      attribute vec4 aStrand; varying vec4 vStrand;`);
+    sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+      vStrand = aStrand;
+      float t = aStrand.z, sd = aStrand.x;
+      // the roots go with her head
+      vec3 hp = (uHeadMat * vec4(transformed, 1.0)).xyz;
+      bool hime = aStrand.y > 1.5;
+      transformed = mix(hp, transformed, hime ? 0.0 : smoothstep(0.05, 0.3, t));
+      if (hime) t *= 0.15;
+      // the wind, then in the fire a rising heat that lifts the whole fall of it
+      float sway = t * t;
+      transformed += sway * (uWind * 0.03 + 0.05 * vec3(sin(uTime * 1.4 + sd * 20.0 + t * 3.0), 0.0, cos(uTime * 1.1 + sd * 13.0 + t * 2.0)));
+      vec3 outw = normalize(vec3(transformed.x, 0.0, transformed.z - 0.02) + vec3(0.0001));
+      float fl = uFloat * smoothstep(0.15, 1.0, t);
+      transformed += fl * (outw * (0.35 + 0.25 * sin(sd * 30.0)) * t + vec3(0.0, 0.55 + 0.35 * sin(sd * 17.0), 0.0) * t * t
+                       + 0.12 * vec3(sin(uTime * 3.2 + sd * 40.0 + t * 6.0), sin(uTime * 2.7 + sd * 31.0), cos(uTime * 3.6 + sd * 23.0 + t * 5.0)));
+      vObj = transformed; vObjN = objectNormal;`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
+      varying vec4 vStrand;`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+      // strands: fine lines across the ribbon, ragged at its edges and its tip
+      float sd = vStrand.x, t = vStrand.z;
+      float across = vMapUv0.x;
+      float lines = 0.5 + 0.5 * sin(across * 40.0 + sd * 90.0 + t * 6.0);
+      float edge = smoothstep(0.0, 0.18, across) * smoothstep(1.0, 0.82, across);
+      float tipCut = step(t, 0.93 + 0.07 * ykH(vec3(floor(across * 12.0), sd * 50.0, 1.0)));
+      float a = edge * (0.55 + 0.45 * lines) * tipCut;
+      if (a < 0.35) discard;
+      diffuseColor.rgb *= 0.82 + 0.18 * lines;
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.80, 0.84, 0.97), 0.25 * t);
+      // ink climbs from the tips
+      float inkH = 1.0 - uCorrupt * 1.05 + (ykH(vec3(sd * 91.0, 0.0, 0.0)) - 0.5) * 0.3;
+      float ink = smoothstep(inkH, inkH + 0.08, t) * smoothstep(0.02, 0.2, uCorrupt);
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.012, 0.010, 0.018), ink);
+      float yInk = ink; float yLines = lines;`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+      totalEmissiveRadiance += uFire * uFireGlow * yInk * 0.5 * (0.5 + 0.5 * sin(vStrand.z * 30.0 - uTime * 6.0 + vStrand.x * 40.0));`);
+  });
+  hairMat.defines = { USE_UV: '' };
+  hairMat.onBeforeCompile = ((orig) => (sh) => { orig(sh); sh.fragmentShader = sh.fragmentShader.replace(/vMapUv0/g, 'vUv'); })(hairMat.onBeforeCompile);
+  const scalpMat = ykMaterial({ name: 'scalp', glow: [0.04, 0.05, 0.08], color: 0xe9edf6, roughness: 0.4, sheen: 1, sheenRoughness: 0.3, sheenColor: new T.Color(0.75, 0.85, 1.0) }, (sh) => {
+    sh.fragmentShader = sh.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+      // combed from a centre parting: fine grooves running back from it
+      float a = atan(vObj.x, vObj.y);
+      float comb = 0.5 + 0.5 * sin(a * 160.0 + ykN(vObj * 60.0) * 3.0);
+      diffuseColor.rgb *= 0.9 + 0.1 * comb;
+      float part = smoothstep(0.004, 0.0, abs(vObj.x)) * step(0.02, vObj.z) * step(0.04, vObj.y);
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.88, 0.85, 0.9), part * 0.6);
+      float ink = smoothstep(0.55, 1.0, uCorrupt) * smoothstep(0.55, 0.7, ykN(vObj * 30.0) + 0.3 * uCorrupt);
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.012, 0.01, 0.018), ink);`);
+    sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n vObj = transformed; vObjN = objectNormal;');
+  });
+  const iceMat = new T.MeshPhysicalMaterial({ color: 0xcfe6ff, roughness: 0.06, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.04, envMapIntensity: 2.2, emissive: new T.Color(0.10, 0.17, 0.30), specularIntensity: 1, ior: 1.31, transparent: true, opacity: 0.88 });
+  YK.mats.push(iceMat);
+  const eyeMat = ykMaterial({ name: 'eye', color: 0xffffff, roughness: 0.12, clearcoat: 1, clearcoatRoughness: 0.03, envMapIntensity: 1.4 }, (sh) => {
+    sh.fragmentShader = sh.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+      // the eye looks down its own +Z: an ice-grey iris and a small pupil; the black spreads from the pupil
+      vec3 en = normalize(vObj);
+      float r = length(en.xy) * step(0.0, en.z);
+      float iris = 1.0 - smoothstep(0.40, 0.44, r);
+      float pupil = 1.0 - smoothstep(0.14, 0.17, r);
+      float rays = 0.85 + 0.15 * sin(atan(en.y, en.x) * 30.0);
+      vec3 sclera = vec3(0.92, 0.94, 0.99) * (0.9 + 0.1 * smoothstep(0.9, 0.5, r));
+      vec3 col = mix(sclera, vec3(0.62, 0.72, 0.84) * rays, iris);
+      col = mix(col, vec3(0.03, 0.03, 0.05), pupil);
+      float black = smoothstep(uEyeBlack * 1.6 - 0.3, uEyeBlack * 1.6 - 0.2, 1.0 - r + step(en.z, 0.0) * 0.0);
+      black = max(black, smoothstep(0.85, 1.0, uEyeBlack));
+      diffuseColor.rgb = mix(col, vec3(0.002, 0.002, 0.004), black);`);
+    sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n vObj = transformed; vObjN = objectNormal;');
+  });
+  const lashMat = new T.MeshStandardMaterial({ color: 0x3a3d4a, roughness: 0.6, side: 2 /* double-sided */ });
+  YK.mats.push(lashMat);
+
+  // --- body
+  const kimono = new T.Mesh(ykKimono(), silk);
+  const obi = new T.Mesh(ykObi(), obiMat);
+  const collarA = new T.Mesh(ykCollar(0.048, 0.016, 0.0), collarIce);
+  const collarB = new T.Mesh(ykCollar(0.036, 0.026, 0.004), silk);
+  const neck = new T.Mesh(new T.CylinderGeometry(0.043, 0.050, 0.16, 24, 1, true), handSkin);
+  neck.position.set(0, 1.515, 0.002); neck.rotation.x = 0.06;
+  pivot.add(kimono, obi, collarA, collarB, neck);
+
+  // --- head (in its own pivot, which turns to look)
+  const headPivot = new T.Group(); headPivot.position.set(YK.neck[0], YK.neck[1], YK.neck[2]); pivot.add(headPivot);
+  const head = new T.Group(); head.position.set(YK.headC[0] - YK.neck[0], YK.headC[1] - YK.neck[1], YK.headC[2] - YK.neck[2]); headPivot.add(head);
+  const skull = new T.Mesh(ykHeadGeo(), skin); head.add(skull);
+  const scalp = new T.Mesh(ykScalpGeo(), scalpMat); head.add(scalp);
+  const eyes = [];
+  YK.eyes = eyes;
+  // the ice ornament in her hair: a snowflake of six prisms and a fall of crystal drops
+  const orn = new T.Group(); orn.position.set(0.062, 0.062, -0.03); orn.rotation.set(0.2, 0.5, -0.5); head.add(orn);
+  for (let i = 0; i < 6; i++) {
+    const pr = new T.Mesh(new T.CylinderGeometry(0.0025, 0.004, 0.05, 6), iceMat);
+    pr.position.set(Math.cos(i * TAU / 6) * 0.025, Math.sin(i * TAU / 6) * 0.025, 0); pr.rotation.z = i * TAU / 6 - Math.PI / 2; orn.add(pr);
+  }
+  for (let i = 0; i < 4; i++) {
+    const drop = new T.Mesh(new T.CylinderGeometry(0, 0.004, 0.035 + 0.015 * i, 6), iceMat);
+    drop.position.set(-0.01 + i * 0.008, -0.04 - 0.012 * i, 0.01); drop.rotation.x = Math.PI; orn.add(drop);
+  }
+  pivot.add(new T.Object3D());
+
+  // --- hair (body space, roots follow the head in the shader)
+  const hairN = UP.tier.name === 'low' ? 220 : UP.tier.name === 'medium' ? 360 : 480;
+  const hair = new T.Mesh(ykHairGeo(hairN), hairMat); hair.frustumCulled = false;
+  pivot.add(hair);
+
+  // --- sleeves
+  const sleeves = [];
+  for (const side of [1, -1]) {
+    const m = ykMaterial({ name: 'sleeve' + side, glow: [0.055, 0.065, 0.10], color: 0xf1f2f7, roughness: 0.55, sheen: 1, sheenRoughness: 0.42, sheenColor: new T.Color(0.86, 0.9, 1.0), side: 2 /* double-sided */, envMapIntensity: 0.9 }, (sh) => {
+      sh.uniforms.uSide = { value: side };
+      sh.vertexShader = sh.vertexShader.replace('varying vec3 vObj; varying vec3 vObjN;', 'varying vec3 vObj; varying vec3 vObjN;\n' + YK_SLEEVE_GLSL);
+      sh.vertexShader = sh.vertexShader.replace('#include <beginnormal_vertex>', `
+        vec3 S = uSide > 0.0 ? uShoulderL : uShoulderR, E = uSide > 0.0 ? uElbowL : uElbowR, W = uSide > 0.0 ? uWristL : uWristR;
+        vec3 sp0 = sleeveAt(aSl.x, aSl.y, aSl.z, S, E, W);
+        vec3 spu = sleeveAt(min(aSl.x + 0.01, 1.0), aSl.y, aSl.z, S, E, W) - sleeveAt(max(aSl.x - 0.01, 0.0), aSl.y, aSl.z, S, E, W);
+        vec3 spv = sleeveAt(aSl.x, min(aSl.y + 0.01, 1.0), aSl.z, S, E, W) - sleeveAt(aSl.x, max(aSl.y - 0.01, 0.0), aSl.z, S, E, W);
+        vec3 objectNormal = normalize(cross(spu, spv)) * aSl.z * uSide;
+        #ifdef USE_TANGENT
+        vec3 objectTangent = vec3(1.0, 0.0, 0.0);
+        #endif`);
+      sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>', `vec3 transformed = sp0;
+        vObj = transformed; vObjN = objectNormal;`);
+      sh.fragmentShader = sh.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+        float bok = smoothstep(0.75, 1.0, vSlH);
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.70, 0.80, 0.97), bok * 0.6);
+        vec2 fp = vec2(vSlS * 2.2, vSlH * 3.0);
+        vec2 fcell = floor(fp), ff = fract(fp) - 0.5;
+        float flake = ykFlake(ff / 0.38) * step(ykH(vec3(fcell, 7.0 + uSideF)), 0.6) * smoothstep(0.35, 0.8, vSlH);
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.80, 0.84, 0.92), flake * 0.8);
+        float n = ykF(vObj * 6.0);
+        float rise = smoothstep(1.0 - uCorrupt * 1.2, 1.1 - uCorrupt * 1.2, vSlH + (n - 0.5) * 0.3) * smoothstep(0.0, 0.2, uCorrupt);
+        float vein = ykVein(vec3(vSlS * 3.0, vSlH * 4.0, uSideF) , 0.05) * smoothstep(0.3, 0.9, uCorrupt);
+        float ink = clamp(max(max(rise, vein), flake * smoothstep(0.05, 0.3, uCorrupt)), 0.0, 1.0);
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.008, 0.006, 0.012), ink);
+        float yInk = ink; float yVein = vein;`);
+      sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
+        varying float vSlS; varying float vSlH; uniform float uSideF;`);
+      sh.uniforms.uSideF = { value: side };
+      sh.vertexShader = sh.vertexShader.replace('#include <common>', `#include <common>
+        varying float vSlS; varying float vSlH;`);
+      sh.vertexShader = sh.vertexShader.replace('vObj = transformed; vObjN = objectNormal;', 'vObj = transformed; vObjN = objectNormal; vSlS = aSl.x; vSlH = aSl.y;');
+      sh.fragmentShader = sh.fragmentShader.replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+        roughnessFactor = mix(roughnessFactor, 0.16, yInk);`);
+      sh.fragmentShader = sh.fragmentShader.replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+        totalEmissiveRadiance += uFire * uFireGlow * yVein * yInk * 2.0 * (0.55 + 0.45 * ykN(vObj * 9.0 + vec3(0.0, -uTime * 1.6, 0.0)));`);
+    });
+    m.customProgramCacheKey = () => 'yk-sleeve' + side;
+    const sl = new T.Mesh(ykSleeveGeo(), m); sl.frustumCulled = false;
+    pivot.add(sl); sleeves.push(sl);
+  }
+
+  // --- hands
+  const hands = [];
+  for (const side of [1, -1]) {
+    const hand = new T.Mesh(ykHandGeo(), handSkin);
+    hand.morphTargetInfluences = [0, 0];
+    if (side < 0) hand.scale.x = -1;
+    pivot.add(hand); hands.push(hand);
+  }
+  YK.hands = hands;
+  YK.head = { pivot: headPivot, head };
+  for (const m of [kimono, obi, collarA, collarB, neck, skull, scalp, hair, ...sleeves, ...hands]) { m.castShadow = false; m.receiveShadow = false; }
+
+  // a soft shadow under her on the snow
+  const shadow = new T.Mesh(new T.PlaneGeometry(2, 2), new T.ShaderMaterial({
+    transparent: true, depthWrite: false, uniforms: { uK: { value: 1 } },
+    vertexShader: 'varying vec2 vU; void main(){ vU = position.xy; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'uniform float uK; varying vec2 vU; void main(){ float r = length(vU); gl_FragColor = vec4(0.0, 0.0, 0.02, 0.42 * uK * smoothstep(1.0, 0.0, r)); }',
+  }));
+  shadow.rotation.x = -Math.PI / 2; shadow.scale.set(0.55, 0.75, 1); shadow.position.y = 0.012; shadow.renderOrder = -1;
+  group.add(shadow); YK.shadow = shadow;
+
+  group.scale.setScalar(YK.scale);
+  YK.arm = { R: ykArm(-1), L: ykArm(1) };
+  ykPlace();
+  G.scene.add(group);
+  YK.ready = true;
+  ykPose(0, 0);
+}
+
+// her place: the clearing by the storm stone, facing the stone
+function ykPlace() {
+  const sd = Math.hypot(WORLD.snow.x, WORLD.snow.z), ax = WORLD.snow.x / sd, az = WORLD.snow.z / sd;
+  let stone = null; for (const p of G.world.perches) if (Math.hypot(p.x - WORLD.snow.x, p.z - WORLD.snow.z) < 70) stone = p;
+  const sx = stone ? stone.x : WORLD.snow.x - 30, sz = stone ? stone.z : WORLD.snow.z + 12;
+  const x = sx - ax * 7.5 + az * 2.2, z = sz - az * 7.5 - ax * 2.2;
+  YK.home = { x, z, y: landHeight(x, z) - 0.02, face: Math.atan2(sx - x, sz - z) };
+  YK.group.position.set(x, YK.home.y, z);
+  YK.group.rotation.y = YK.home.face;
+}
+
+// ---------------------------------------------------------------- arms
+function ykArm(side) {
+  return {
+    side, S: new T.Vector3(side * YK.shoulder[0], YK.shoulder[1], YK.shoulder[2]),
+    E: new T.Vector3(), W: new T.Vector3(), target: new T.Vector3(side * 0.04, 1.09, 0.17), pole: new T.Vector3(side, -0.4, -0.6),
+    want: new T.Vector3(side * 0.04, 1.09, 0.17), wantPole: new T.Vector3(side, -0.4, -0.6),
+    palm: new T.Vector3(-side, 0, 0.3), wantPalm: new T.Vector3(-side, 0, 0.3), open: 0, wantOpen: 0, fold: 1, wantFold: 1,
+  };
+}
+// two-bone reach: elbow from shoulder, wrist target and a pole
+const _ykA = { d: null, p: null, e: null, q: null, m: null, x: null, y: null, z: null };
+function ykSolve(a) {
+  const L1 = 0.29, L2 = 0.25;
+  const d = (_ykA.d = _ykA.d || new T.Vector3()).subVectors(a.target, a.S);
+  let D = d.length(); const maxD = L1 + L2 - 1e-3; if (D > maxD) { d.multiplyScalar(maxD / D); D = maxD; }
+  a.W.copy(a.S).add(d);
+  const cosA = clamp((L1 * L1 + D * D - L2 * L2) / (2 * L1 * D), -1, 1), sinA = Math.sqrt(1 - cosA * cosA);
+  const dn = d.clone().divideScalar(D || 1);
+  const pole = (_ykA.p = _ykA.p || new T.Vector3()).copy(a.pole).addScaledVector(dn, -a.pole.dot(dn)).normalize();
+  a.E.copy(a.S).addScaledVector(dn, cosA * L1).addScaledVector(pole, sinA * L1);
+}
+
+// poses: where each wrist goes, where its elbow points, which way the palm faces, and how open the hand is
+const YK_POSES = {
+  fold:   { R: [-0.035, 1.085, 0.175], L: [0.035, 1.10, 0.18], poleR: [-1, -0.5, -0.4], poleL: [1, -0.5, -0.4], palmR: [1, 0.2, 0.3], palmL: [-1, 0.2, 0.3], open: 0, fold: 1 },
+  spread: { R: [-0.66, 1.36, 0.10], L: [0.66, 1.36, 0.10], poleR: [0, -1, -0.4], poleL: [0, -1, -0.4], palmR: [0, -0.3, 1], palmL: [0, -0.3, 1], open: 1, fold: 0 },
+  raise:  { R: [-0.24, 1.95, 0.08], L: [0.24, 1.95, 0.08], poleR: [-1, 0, -0.2], poleL: [1, 0, -0.2], palmR: [0.4, 0.7, 0.3], palmL: [-0.4, 0.7, 0.3], open: 1, fold: 0 },
+  cross:  { R: [0.10, 1.30, 0.22], L: [-0.10, 1.33, 0.23], poleR: [-1, -0.6, 0], poleL: [1, -0.6, 0], palmR: [0, 0, -1], palmL: [0, 0, -1], open: 0.3, fold: 0.4 },
+  low:    { R: [-0.30, 0.98, 0.20], L: [0.30, 0.98, 0.20], poleR: [-1, -0.2, -0.6], poleL: [1, -0.2, -0.6], palmR: [0, -1, 0.2], palmL: [0, -1, 0.2], open: 1, fold: 0 },
+  hang:   { R: [-0.22, 0.90, 0.06], L: [0.22, 0.90, 0.06], poleR: [-1, 0, -0.3], poleL: [1, 0, -0.3], palmR: [1, 0, 0], palmL: [-1, 0, 0], open: 0.2, fold: 0.2 },
+};
+// set a pose for one or both arms; `aim` (body-space direction) points the right hand for 'point'
+function ykSetPose(name, which, aim) {
+  const P = YK_POSES[name] || YK_POSES.fold;
+  for (const key of which ? [which] : ['R', 'L']) {
+    const a = YK.arm[key];
+    if (name === 'point' && aim) {
+      a.want.copy(aim).normalize().multiplyScalar(0.53).add(a.S); a.wantPole.set(a.side, -0.6, -0.5);
+      a.wantPalm.copy(aim).normalize(); a.wantOpen = 1; a.wantFold = 0;
+      continue;
+    }
+    const w = P[key], pl = key === 'R' ? P.poleR : P.poleL, pm = key === 'R' ? P.palmR : P.palmL;
+    a.want.set(w[0], w[1], w[2]); a.wantPole.set(pl[0], pl[1], pl[2]); a.wantPalm.set(pm[0], pm[1], pm[2]).normalize();
+    a.wantOpen = P.open; a.wantFold = P.fold;
+  }
+}
+
+// ---------------------------------------------------------------- per frame
+// lift: metres off the snow; look: a world point for her eyes (or null); dt: step
+const _ykV = { v: null, q: null, m: null };
+function ykPose(dt, t, look) {
+  if (!YK.ready) return;
+  const u = YK.u;
+  u.uTime.value = t;
+  // arms ease toward their pose
+  for (const key of ['R', 'L']) {
+    const a = YK.arm[key], k = dt > 0 ? 1 - Math.exp(-(YK.armRate || 6) * dt) : 1;
+    a.target.lerp(a.want, k); a.pole.lerp(a.wantPole, k).normalize(); a.palm.lerp(a.wantPalm, k).normalize();
+    a.open = lerp(a.open, a.wantOpen, k); a.fold = lerp(a.fold, a.wantFold, k);
+    ykSolve(a);
+    const pre = key === 'R' ? 'R' : 'L';
+    u['uShoulder' + pre].value.copy(a.S); u['uElbow' + pre].value.copy(a.E); u['uWrist' + pre].value.copy(a.W);
+    // the hand: at the wrist, fingers on down the forearm's line, palm turned toward `palm`
+    const hand = YK.hands[key === 'L' ? 0 : 1];
+    const fwd = _ykV.v || (_ykV.v = new T.Vector3()); fwd.subVectors(a.W, a.E).normalize();
+    const palm = a.palm.clone().addScaledVector(fwd, -a.palm.dot(fwd)); if (palm.lengthSq() < 1e-4) palm.set(0, 0, 1); palm.normalize();
+    const x = new T.Vector3().crossVectors(fwd, palm.clone().negate()).normalize();
+    const m = _ykV.m || (_ykV.m = new T.Matrix4());
+    m.makeBasis(x, fwd, palm.clone().negate());
+    hand.quaternion.setFromRotationMatrix(m);
+    hand.position.copy(a.W).addScaledVector(fwd, 0.012);
+    hand.morphTargetInfluences[0] = a.open; hand.morphTargetInfluences[1] = a.fold * (1 - a.open) * 0.8;
+  }
+  // the head turns toward what she watches, within a woman's reach
+  const hp = YK.head.pivot;
+  let yaw = 0, pitch = 0.08;
+  if (look) {
+    const l = YK.group.worldToLocal(_ykV.q || (_ykV.q = new T.Vector3()).copy(look));
+    const dx = l.x - YK.neck[0], dy = l.y - YK.headC[1] - YK.pivot.position.y, dz = l.z - YK.neck[2];
+    yaw = clamp(Math.atan2(dx, dz) - YK.pivot.rotation.y, -0.9, 0.9); pitch = clamp(-Math.atan2(dy, Math.hypot(dx, dz)), -0.5, 0.35);
+  }
+  const k = dt > 0 ? 1 - Math.exp(-2.2 * dt) : 1;
+  hp.rotation.y = lerp(hp.rotation.y, yaw, k); hp.rotation.x = lerp(hp.rotation.x, pitch + (YK.bow || 0), k);
+  hp.updateMatrix();
+  // the hair roots ride on the head: the head's turn about the neck, in body space
+  const hm = u.uHeadMat.value;
+  hm.copy(hp.matrix);
+  hm.multiply(new T.Matrix4().makeTranslation(-YK.neck[0], -YK.neck[1], -YK.neck[2]));
+  // eyelids: 0 shut … 1 open, with a blink now and then
+  const blink = (t % 4.7) < 0.13 ? 0.15 : 1;
+  u.uLid.value = (YK.lidOpen == null ? 0 : YK.lidOpen) * blink;
+}
+
+// ============================================================================
+// 65b yukifight — the snow princess at peace, her turn, and her fires.
+//
+// At peace she stands with her hands folded in the falling snow, diamond dust
+// glittering round her. Come near and she opens her eyes and follows you with
+// them. Come too near, or strike her, and she turns:
+//
+//   turn     her eyes fill with black from the pupil out; black runs from them
+//            down her face; ink rises through her white silk from the hem and
+//            spreads in veins; her hair lifts; she rises off the snow, opens her
+//            arms, and fire starts in her palms (the camera comes in close for it)
+//   phases   five fires, each hotter than the last: red, orange, yellow, white,
+//            blue. Every few strikes from a summon drives her to the next; each
+//            change is a flare of the new colour, and her moves grow faster and
+//            more numerous
+//   prism    after the blue, she spins, and for a few seconds throws every colour
+//            at once: five spiral streams, five rings, five orbs juggled round her
+//            that meet over her head and burst. Then all of it is deep purple,
+//            and she fights the last stage in purple fire
+//   fall     struck enough in purple, her fire dies in a burst of steam, the ink
+//            drains out of her, and she settles to the snow at peace again
+//
+// Her moves, any of which can be thrown at you in any stage that allows it:
+//   petals    jets of flame from her in a ring, turning slowly, like the petals of a fire flower
+//   lanterns  fire-lanterns that gather round her and are sent after you one by one
+//   stream    a stream of flame from her hand that follows you, a little late
+//   ring      arms crossed, then flung open: a wall of fire that runs out across the snow
+//   vortex    a funnel of fire that rises round her and walks toward you
+//   pillars   the snow glows under you and erupts in columns of fire
+//
+// Her fire does no damage (there is no health): a burst knocks you off your line, as the wyrm's glass does.
+// ============================================================================
+
+const YKF = {
+  state: 'peace', t: 0, phase: 0, hits: 0, corrupt: 0, eyeBlack: 0, lift: 0, float: 0, fireGlow: 0,
+  yaw: 0, spin: 0, spinV: 0, move: null, cool: 2, last: '', invuln: 0, sleep: 0, pal: 0, melt: 0, flash: 0,
+  acc: {}, extra: null, posed: false,
+  proxy: { yuki: true, alive: true, mode: 'idle', x: 0, y: 0, z: 0, ax: 0, ay: 0, az: 0, hx: 0, hy: 0, hz: 0 },
+  stats: { moves: {}, knocks: 0, struck: 0, phases: 0, falls: 0, wakes: 0 },
+  P: {
+    notice: 70, wake: 30, forget: 240,
+    perPhase: [2, 2, 3, 3, 3, 4],            // strikes to drive her out of each stage
+    rest: 40,                                // after her fall, seconds before she can be woken again
+    pal: [0, 1, 2, 3, 4, 6],                 // the palette of each stage (66 fire): red, orange, yellow, white, blue, purple
+    moves: [
+      ['petals', 'lanterns', 'stream'],
+      ['petals', 'lanterns', 'stream', 'ring'],
+      ['petals', 'lanterns', 'stream', 'ring', 'vortex'],
+      ['petals', 'lanterns', 'stream', 'ring', 'vortex', 'pillars'],
+      ['petals', 'lanterns', 'stream', 'ring', 'vortex', 'pillars'],
+      ['petals', 'lanterns', 'stream', 'ring', 'vortex', 'pillars'],
+    ],
+  },
+};
+const _yk = { a: null, b: null, c: null, d: null, e: null, chest: null, hand: [null, null], her: null, q: null };
+
+function ykScratch() {
+  if (_yk.a) return;
+  for (const k of ['a', 'b', 'c', 'd', 'e', 'chest', 'her']) _yk[k] = new T.Vector3();
+  _yk.hand = [new T.Vector3(), new T.Vector3()];
+  _yk.aim = new T.Vector3(1, 0, 0);
+}
+// how much fire this device draws
+function ykRate() { return UP.tier.name === 'low' ? 0.5 : UP.tier.name === 'medium' ? 0.85 : 1.15; }
+// whole particles to emit this frame at `rate` a second (rate already scaled by the device)
+function ykEmit(key, rate, dt) { const a = (YKF.acc[key] || 0) + rate * dt; const n = Math.floor(a); YKF.acc[key] = a - n; return n; }
+function ykPalNow() { return YKF.P.pal[Math.max(0, YKF.phase - 1)]; }
+
+// ---------------------------------------------------------------- sounds, placed in the world
+function ykSound(kind, s, more) {
+  const g = YK.group.position, c = G.camera.position, d = Math.hypot(g.x - c.x, g.z - c.z);
+  const lvl = clamp(1.2 - d / 260, 0.05, 1) * s;
+  const r = _yk.e || (_yk.e = new T.Vector3()); r.set(1, 0, 0).applyQuaternion(G.camera.quaternion);
+  const pan = clamp(((g.x - c.x) * r.x + (g.z - c.z) * r.z) / Math.max(10, d), -0.8, 0.8);
+  audioFire(kind, lvl, Object.assign({ pan, pal: ykPalNow() }, more || {}));
+}
+
+// ---------------------------------------------------------------- knocks
+function ykKnock(dx, dy, dz, s, why) {
+  if (!G.started || !knockBird(dx, dy, dz, s)) return false;
+  YKF.stats.knocks++; flyEvent('knock', s, { why });
+  const p = G.flight.position;
+  fxSparks(p.x, p.y, p.z, 14, 9, ykPalNow());
+  fxBurst(p.x, p.y, p.z, 8, 4, 0.35, ykPalNow(), { life: 0.4 });
+  audioFire('sizzle', Math.min(1, 0.5 + s * 0.6), { pan: 0 });
+  return true;
+}
+
+// ---------------------------------------------------------------- where she is
+function ykWorld() {
+  const g = YK.group;
+  g.updateMatrixWorld(true);
+  const S = YK.scale, ly = YKF.lift;
+  _yk.chest.set(0, (1.25 + ly) * S, 0).applyAxisAngle(_yk.b.set(0, 1, 0), 0).add(g.position);
+  for (const k of [0, 1]) {
+    const a = k === 0 ? YK.arm.R : YK.arm.L;
+    _yk.hand[k].copy(a.W);
+    YK.pivot.localToWorld(_yk.hand[k]);
+  }
+}
+
+// ---------------------------------------------------------------- the melted snow round her
+function ykMeltSetup() {
+  const R = 16, N = 48, P = [], I = [], UV = [];
+  const h = YK.home;
+  for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) {
+    const x = (i / N * 2 - 1) * R, z = (j / N * 2 - 1) * R;
+    P.push(x, landHeight(h.x + x, h.z + z) - h.y + 0.025, z); UV.push(x / R, z / R);
+  }
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) { const a = j * (N + 1) + i; I.push(a, a + N + 1, a + 1, a + 1, a + N + 1, a + N + 2); }
+  const g = new T.BufferGeometry();
+  g.setAttribute('position', new T.Float32BufferAttribute(P, 3)); g.setAttribute('uv', new T.Float32BufferAttribute(UV, 2)); g.setIndex(I);
+  const mat = new T.ShaderMaterial({
+    transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+    uniforms: { uMelt: { value: 0 }, uFire: { value: new T.Color() }, uGlow: { value: 0 }, uTime: { value: 0 }, tNoise: { value: FX.noise } },
+    vertexShader: 'varying vec2 vU; void main(){ vU = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: `
+      uniform float uMelt; uniform vec3 uFire; uniform float uGlow; uniform float uTime; uniform sampler2D tNoise; varying vec2 vU;
+      void main() {
+        float r = length(vU) * 16.0;
+        float n = texture2D(tNoise, vU * 0.9 + 0.3).r, n2 = texture2D(tNoise, vU * 3.0).g;
+        float edge = uMelt + (n - 0.5) * 2.2 * min(uMelt, 4.0) * 0.4;
+        float wet = 1.0 - smoothstep(edge - 0.6, edge + 0.2, r);
+        if (wet <= 0.003) discard;
+        // melted snow: dark wet ground, a bright rim of slush, embers where it is hottest
+        vec3 col = mix(vec3(0.020, 0.022, 0.028), vec3(0.05, 0.055, 0.07), n2);
+        float rim = smoothstep(edge - 1.0, edge - 0.1, r) * wet;
+        col = mix(col, vec3(0.16, 0.17, 0.21), rim * 0.6);
+        float hot = (1.0 - smoothstep(0.0, edge * 0.55 + 0.5, r)) * uGlow;
+        float emb = smoothstep(0.62, 0.8, texture2D(tNoise, vU * 5.0 + vec2(0.0, uTime * 0.02)).b);
+        gl_FragColor = vec4(col + uFire * hot * (0.35 + 1.6 * emb) * 0.6, wet * 0.92);
+      }`,
+  });
+  const m = new T.Mesh(g, mat); m.position.set(h.x, h.y, h.z); m.renderOrder = 0; m.frustumCulled = false;
+  G.scene.add(m); YKF.meltMesh = m;
+}
+
+// ---------------------------------------------------------------- per frame
+function updateYuki(dt) {
+  if (!YK.ready) return;
+  const t0 = performance.now();
+  try { updateYuki1(dt); } finally { YKF.cost = lerp(YKF.cost || 0, performance.now() - t0, 0.05); }
+}
+function updateYuki1(dt) {
+  ykScratch();
+  if (!YKF.meltMesh) { try { ykMeltSetup(); } catch (e) { warn('yuki melt', e); YKF.meltMesh = { material: { uniforms: { uMelt: {}, uFire: { value: new T.Color() }, uGlow: {}, uTime: {} } } }; } }
+  const u = YK.u, t = UP.clock, f = G.flight, fp = f.position, g = YK.group, P = YKF.P;
+  const d = Math.hypot(fp.x - g.position.x, fp.z - g.position.z);
+  YKF.t += dt; YKF.invuln = Math.max(0, YKF.invuln - dt); YKF.sleep = Math.max(0, YKF.sleep - dt); YKF.flash = Math.max(0, YKF.flash - dt * 2.5);
+  ykWorld();
+  const st = YKF.state;
+
+  if (st === 'peace') ykPeace(dt, d);
+  else if (st === 'turn') ykTurn(dt, d);
+  else if (st === 'fight') ykFight(dt, d);
+  else if (st === 'shift') ykShift(dt, d);
+  else if (st === 'prism') ykPrism(dt, d);
+  else if (st === 'fall' || st === 'calm') ykFall(dt, d);
+
+  // she turns toward you in battle (the prism spins her)
+  const fighting = st !== 'peace' && st !== 'fall' && st !== 'calm';
+  if (st === 'prism') { YKF.spin += YKF.spinV * dt; YK.pivot.rotation.y = YKF.yaw + YKF.spin; }
+  else {
+    if (fighting) {
+      const want = Math.atan2(fp.x - g.position.x, fp.z - g.position.z) - g.rotation.y;
+      YKF.yaw = dampAngle(YKF.yaw, want, 2.2, dt);
+    } else YKF.yaw = dampAngle(YKF.yaw, 0, 0.8, dt);
+    YKF.spin = 0; YK.pivot.rotation.y = YKF.yaw;
+  }
+  // her body: breath, lift, the shiver of a strike
+  const breath = Math.sin(t * 1.5);
+  YK.pivot.position.y = YKF.lift + 0.002 * breath + (fighting ? 0.05 * Math.sin(t * 1.1) : 0);
+  YK.pivot.scale.set(1 + 0.003 * breath, 1, 1 + 0.003 * breath);
+  YK.pivot.rotation.x = -0.05 * YKF.flash;
+  if (STORM.wind) u.uWind.value.copy(STORM.wind).multiplyScalar(0.25);
+  u.uCorrupt.value = YKF.corrupt; u.uEyeBlack.value = YKF.eyeBlack; u.uFloat.value = YKF.float;
+  u.uFireGlow.value = YKF.fireGlow * (1 + 1.5 * YKF.flash);
+  const pal = FX_PAL[YKF.state === 'prism' && YKF.phaseVis != null ? YKF.phaseVis : ykPalNow()] || FX_PAL[0];
+  u.uFire.value.setRGB(pal[1][0] * pal[3], pal[1][1] * pal[3], pal[1][2] * pal[3]);
+  ykPose(dt, t, (fighting || d < P.notice) ? fp : null);
+  YK.shadow.material.uniforms.uK.value = 1 / (1 + YKF.lift * 1.5);
+  // the melt
+  const mu = YKF.meltMesh.material.uniforms;
+  mu.uMelt.value = YKF.melt; mu.uFire.value.copy(u.uFire.value); mu.uGlow.value = fighting ? 0.6 + 0.4 * YKF.phase / 6 : Math.max(0, (mu.uGlow.value || 0) - dt * 0.3); mu.uTime.value = t;
+  if (YKF.meltMesh.visible !== undefined) YKF.meltMesh.visible = YKF.melt > 0.05;
+  // what a summon aims at: her breast
+  const pr = YKF.proxy;
+  pr.x = g.position.x; pr.y = g.position.y; pr.z = g.position.z;
+  pr.ax = _yk.chest.x; pr.ay = _yk.chest.y; pr.az = _yk.chest.z;
+  // drawn only from near enough to see
+  g.visible = Math.hypot(G.camera.position.x - g.position.x, G.camera.position.z - g.position.z) < 340;
+}
+
+// ---------------------------------------------------------------- at peace
+function ykPeace(dt, d) {
+  const P = YKF.P, f = G.flight;
+  const near = d < P.notice;
+  YK.lidOpen = damp(YK.lidOpen || 0, near ? 0.85 : 0.1, near ? 1.2 : 0.6, dt);
+  YKF.corrupt = damp(YKF.corrupt, 0, 1.5, dt); YKF.eyeBlack = damp(YKF.eyeBlack, 0, 2, dt); YKF.float = damp(YKF.float, 0, 1.5, dt);
+  YKF.lift = damp(YKF.lift, 0, 1.2, dt); YKF.fireGlow = damp(YKF.fireGlow, 0, 1.5, dt); YKF.melt = damp(YKF.melt, 0, 0.05, dt);
+  if (!YKF.posed) { ykSetPose('fold'); YKF.posed = true; YK.armRate = 2.5; }
+  // diamond dust: a few glints of ice turning in the air round her
+  if (YK.group.visible && UP.tier.name !== 'low') {
+    const n = ykEmit('dust', 9 * ykRate(), dt);
+    for (let i = 0; i < n; i++) {
+      const e = fxSpec(), a = Math.random() * TAU, r = 0.6 + Math.random() * 2.6, c = YK.group.position;
+      e.px = c.x + Math.cos(a) * r; e.py = c.y + 0.2 + Math.random() * 2.6; e.pz = c.z + Math.sin(a) * r;
+      e.vx = 0; e.vy = 0.15; e.vz = 0; e.cx = c.x; e.cy = c.y; e.cz = c.z; e.omega = 0.35;
+      e.life = lerp(2.5, 4.5, Math.random()); e.size0 = e.size1 = lerp(0.012, 0.028, Math.random());
+      e.heat = 0.95; e.pal = 7; e.alpha = 0.9; e.stretch = 0; e.turb = 0.15; e.wind = 0.6;
+      fxSpawn(FX.ember, e);
+    }
+  }
+  // wake: come too close while flying, or strike her
+  if (YKF.sleep <= 0 && G.started && f.mode === 'flying' && d < P.wake) ykWake();
+}
+
+function ykWake() {
+  YKF.state = 'turn'; YKF.t = 0; YKF.phase = 0; YKF.hits = 0; YKF.move = null; YKF.stats.wakes++;
+  YK.armRate = 1.6;
+  ykSetPose('hang');
+  ykSound('turn', 1);
+  // the camera comes in to her face for the change, if you are close enough to see it
+  const f = G.flight.position, g = YK.group.position;
+  if (Math.hypot(f.x - g.x, f.z - g.z) < 75 && !(G.chase && G.chase.blend > 0.05) && !(AIM && AIM.blend > 0.1)) ykCine(3.4);
+}
+
+// ---------------------------------------------------------------- the turn
+function ykTurn(dt) {
+  const t = YKF.t;
+  YK.lidOpen = damp(YK.lidOpen || 0, 1, 4, dt);
+  YKF.eyeBlack = smooth(0.25, 1.25, t);
+  YKF.corrupt = 0.85 * smooth(0.7, 3.2, t);
+  YKF.float = 0.7 * smooth(1.0, 3.0, t);
+  YKF.lift = 0.75 * smooth(1.3, 3.2, t);
+  YKF.melt = Math.max(YKF.melt, 2.5 * smooth(2.4, 3.4, t));
+  if (t > 1.0 && !YKF.turnA) { YKF.turnA = true; ykSound('crack', 0.9); }
+  if (t > 2.2 && !YKF.turnB) { YKF.turnB = true; ykSetPose('spread'); YK.armRate = 3; }
+  // the first flames in her palms
+  if (t > 2.4) {
+    const n = ykEmit('palm', 40 * ykRate() * smooth(2.4, 3.3, t), dt);
+    for (let i = 0; i < n; i++) { const h = _yk.hand[i & 1]; fxFlame(h.x, h.y, h.z, 0, 1.2, 0, 0.22, 0, { life: 0.6, buoy: 3, turb: 0.4, smoke: 0 }); }
+    fxLight(_yk.chest.x, _yk.chest.y, _yk.chest.z, 1.5 * smooth(2.4, 3.4, t), 0);
+  }
+  if (t >= 3.4) { YKF.turnA = YKF.turnB = false; ykPhase(1); }
+}
+
+// a new stage: a flare of the new colour
+function ykPhase(n) {
+  YKF.phase = n; YKF.hits = 0; YKF.state = 'shift'; YKF.t = 0; YKF.move = null; YKF.cool = 1.2; YKF.invuln = 1.6;
+  YKF.stats.phases = Math.max(YKF.stats.phases, n);
+  const c = _yk.chest, pal = ykPalNow();
+  fxBurst(c.x, c.y, c.z, Math.round(70 * ykRate()), 11, 0.7, pal, { life: 0.9, sparks: 0.4 });
+  fxSparks(c.x, c.y, c.z, Math.round(40 * ykRate()), 16, pal);
+  ykRing(c.x, YK.group.position.y, c.z, 14, 1.2, 10, pal, 0.55);
+  ykSound(n === 1 ? 'ignite' : 'phase', 1);
+  YKF.melt = Math.max(YKF.melt, 2.5 + n * 0.9);
+}
+
+function ykShift(dt, d) {
+  YKF.fireGlow = damp(YKF.fireGlow, 1, 3, dt);
+  ykAura(dt, 1.4);
+  if (YKF.t > 1.4) { YKF.state = 'fight'; YKF.t = 0; }
+  if (d > YKF.P.forget) ykCalm();
+}
+
+// ---------------------------------------------------------------- the fight
+function ykFight(dt, d) {
+  const P = YKF.P;
+  YKF.corrupt = damp(YKF.corrupt, 0.85 + 0.03 * YKF.phase, 1, dt); YKF.eyeBlack = 1;
+  YKF.float = damp(YKF.float, 0.65 + 0.05 * YKF.phase, 1, dt); YKF.lift = damp(YKF.lift, 0.75 + 0.06 * YKF.phase, 1, dt);
+  YKF.fireGlow = damp(YKF.fireGlow, 1, 2, dt);
+  ykAura(dt, 1);
+  if (d > P.forget) { ykCalm(); return; }
+  if (YKF.move) {
+    const m = YKF.move;
+    m.t += dt;
+    let done = false;
+    try { done = m.update(m, dt); } catch (e) { warn('yuki move ' + m.name, e); done = true; }
+    if (done) { YKF.move = null; YKF.cool = lerp(2.4, 1.0, (YKF.phase - 1) / 5) * lerp(0.8, 1.2, Math.random()); ykSetPose('low'); }
+  } else {
+    YKF.cool -= dt;
+    if (YKF.cool <= 0) ykChoose(d);
+  }
+  // a second move alongside, in the last stages
+  if (YKF.extra) {
+    const m = YKF.extra; m.t += dt;
+    let done = false;
+    try { done = m.update(m, dt); } catch (e) { warn('yuki move ' + m.name, e); done = true; }
+    if (done) YKF.extra = null;
+  }
+}
+
+function ykChoose(d) {
+  const list = YKF.P.moves[Math.max(0, YKF.phase - 1)].filter((n) => n !== YKF.last);
+  // the stream and the lanterns want you in reach; the ring and the petals want you near
+  const w = list.map((n) => (n === 'stream' ? (d < 40 ? 2 : 0.4) : n === 'petals' ? (d < 30 ? 2.2 : 0.8) : n === 'ring' ? (d < 50 ? 1.6 : 0.5) : n === 'pillars' ? 1.4 : n === 'vortex' ? 1.3 : 1.6));
+  let r = Math.random() * w.reduce((a, b) => a + b, 0), pick = list[0];
+  for (let i = 0; i < list.length; i++) { r -= w[i]; if (r <= 0) { pick = list[i]; break; } }
+  YKF.move = ykMove(pick); YKF.last = pick;
+  YKF.stats.moves[pick] = (YKF.stats.moves[pick] || 0) + 1;
+  // stages five and six throw a second fire at the same time now and then
+  if (YKF.phase >= 5 && !YKF.extra && Math.random() < (YKF.phase === 6 ? 0.55 : 0.35)) {
+    const other = ['lanterns', 'pillars', 'ring'].filter((n) => n !== pick);
+    const o = other[Math.floor(Math.random() * other.length)];
+    YKF.extra = ykMove(o, true); YKF.stats.moves[o] = (YKF.stats.moves[o] || 0) + 1;
+  }
+}
+
+function ykMove(name, extra) {
+  const m = { name, t: 0, extra: !!extra, n: 0, list: [], done: false, hit: false };
+  const fn = YK_MOVES[name];
+  fn.start(m);
+  m.update = fn.update;
+  return m;
+}
+
+// she burns: flames from her hands, a ring of low fire on the snow round her, sparks, steam where the snow melts
+function ykAura(dt, k) {
+  const pal = ykPalNow(), R = ykRate(), c = YK.group.position, heat = 0.6 + 0.08 * YKF.phase;
+  for (let h = 0; h < 2; h++) {
+    const n = ykEmit('hand' + h, 34 * R * k, dt), p = _yk.hand[h];
+    for (let i = 0; i < n; i++) fxFlame(p.x, p.y, p.z, (Math.random() - 0.5) * 0.6, 1.4, (Math.random() - 0.5) * 0.6, 0.28, pal, { life: lerp(0.4, 0.75, Math.random()), buoy: 4, turb: 0.5, heat, smoke: 0.05 });
+  }
+  const n = ykEmit('ground', 46 * R * k, dt), gy = c.y;
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * TAU, r = 0.7 + Math.random() * 0.9;
+    fxFlame(c.x + Math.cos(a) * r, gy + 0.05, c.z + Math.sin(a) * r, Math.cos(a) * 0.3, 0.6 + Math.random(), Math.sin(a) * 0.3, 0.45, pal, { life: lerp(0.5, 0.9, Math.random()), buoy: 3.2, turb: 0.5, heat: heat * 0.9 });
+  }
+  // steam from the edge of the melt
+  const ns = ykEmit('steam', 6 * R, dt);
+  for (let i = 0; i < ns; i++) { const a = Math.random() * TAU, r = YKF.melt * (0.8 + Math.random() * 0.25); fxPuff(c.x + Math.cos(a) * r, gy + 0.2, c.z + Math.sin(a) * r, 0, 0.9, 0, 0.9, 7, 2.6, 0.32); }
+  fxLight(_yk.chest.x, _yk.chest.y + 0.5, _yk.chest.z, 3 + 0.7 * YKF.phase, pal);
+  fxShimmer(c.x, c.y + 3.2, c.z, 4, 0.7);
+  // her roar, overlapping half-second breaths of it
+  YKF.roarT = (YKF.roarT || 0) - dt;
+  if (YKF.roarT <= 0) { YKF.roarT = 0.45; ykSound('roar', 0.35 + 0.05 * YKF.phase, { dur: 0.75 }); }
+}
+
+// a ring of fire running out over the snow from (x, z): radius to `R` at `speed`, flames `tall` metres high
+function ykRing(x, y, z, R, r0, speed, pal, tall) {
+  const ring = { r: r0, R, speed, pal, tall, x, y, z, id: (YKF.ringN = (YKF.ringN || 0) + 1) };
+  fxEmitter((dt) => {
+    ring.r += ring.speed * dt;
+    const C = TAU * ring.r, spacing = 0.3 + ring.r * 0.022, n = Math.min(90, ykEmit('rg' + ring.id, Math.min(4000, (C / spacing) / 0.5) * ykRate(), dt));
+    const fade = 1 - smooth(ring.R * 0.7, ring.R, ring.r);
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * TAU, px = x + Math.cos(a) * ring.r, pz = z + Math.sin(a) * ring.r;
+      const big = Math.random();
+      fxFlame(px, landHeight(px, pz) + 0.05, pz, Math.cos(a) * speed * 0.3, (1.5 + 4 * tall) * lerp(0.6, 1.2, big), Math.sin(a) * speed * 0.3, (0.35 + 0.7 * tall) * lerp(0.6, 1.4, big), pal, { life: lerp(0.4, 0.75, Math.random()), buoy: 5, turb: 1.0, alpha: 0.9 * fade + 0.05, billow: big > 0.7 });
+    }
+  }, (R - r0) / speed);
+  return ring;
+}
+
+// ---------------------------------------------------------------- the moves
+const YK_MOVES = {
+  // jets of flame in a ring, turning
+  petals: {
+    start(m) {
+      m.n = 5 + YKF.phase + (YKF.phase >= 5 ? 2 : 0); m.rot = Math.random() * TAU; m.spin = (Math.random() < 0.5 ? -1 : 1) * (0.3 + 0.07 * YKF.phase);
+      m.dur = 3.4 + 0.25 * YKF.phase; m.tilt = YKF.phase >= 4 ? 0.18 : 0.08;
+      if (!m.extra) ykSetPose('spread');
+      ykSound('gather', 0.8);
+    },
+    update(m, dt) {
+      const pal = ykPalNow(), c = _yk.chest, f = G.flight.position;
+      if (m.t < 0.6) { // gathering in the palms
+        const n = ykEmit('pg', 60 * ykRate(), dt);
+        for (let i = 0; i < n; i++) { const h = _yk.hand[i & 1]; fxFlame(h.x, h.y, h.z, 0, 0.5, 0, 0.3, pal, { life: 0.35, buoy: 2 }); }
+        return false;
+      }
+      if (!m.fired) { m.fired = true; ykSound('jet', 1, { dur: m.dur - 0.6 }); }
+      const live = m.t < m.dur - 0.35, speed = 30 + YKF.phase * 2;
+      const per = ykEmit('pj', 52 * ykRate() * m.n, dt);
+      for (let i = 0; i < per; i++) {
+        if (!live) break;
+        const j = i % m.n, a = m.rot + j * TAU / m.n + m.spin * m.t, tilt = (j % 2 ? 1 : -1) * m.tilt;
+        const dx = Math.sin(a), dz = Math.cos(a), sp = speed * lerp(0.85, 1.05, Math.random());
+        const ox = c.x + dx * 0.5, oy = c.y - 0.1, oz = c.z + dz * 0.5;
+        fxFlame(ox, oy, oz, dx * sp + (Math.random() - 0.5) * 3.2, tilt * sp + (Math.random() - 0.5) * 3.2, dz * sp + (Math.random() - 0.5) * 3.2, 0.55, pal, { life: lerp(0.7, 1.0, Math.random()), drag: 1.05, buoy: 3, turb: 1.6, sparks: 0.1, smoke: 0.08, billow: Math.random() < 0.65, stretch: 0.15 });
+      }
+      // a jet takes you if you are in its line, within its reach
+      if (live && m.t > 0.75) {
+        for (let j = 0; j < m.n; j++) {
+          const a = m.rot + j * TAU / m.n + m.spin * m.t, tilt = (j % 2 ? 1 : -1) * m.tilt;
+          const dx = Math.sin(a), dz = Math.cos(a), dl = Math.hypot(1, tilt);
+          const rx = f.x - c.x, ry = f.y - c.y, rz = f.z - c.z;
+          const along = (rx * dx + ry * tilt + rz * dz) / dl;
+          if (along < 0.5 || along > 23) continue;
+          const px = rx - dx * along / dl, py = ry - tilt * along / dl, pz = rz - dz * along / dl;
+          if (Math.hypot(px, py, pz) < 1.3 + along * 0.06) { ykKnock(dx, 0.3, dz, 0.75, 'petals'); break; }
+        }
+      }
+      return m.t > m.dur + 0.6;
+    },
+  },
+
+  // fire-lanterns gathered round her, then sent after you
+  lanterns: {
+    start(m) {
+      const n = 3 + Math.floor(YKF.phase * 0.75);
+      m.balls = [];
+      for (let i = 0; i < n; i++) m.balls.push({ a: i * TAU / n, born: 0.25 * i, state: 'orbit', p: new T.Vector3(), v: new T.Vector3(), life: 0, go: 1.3 + 0.42 * i, boom: false });
+      m.dur = 1.3 + 0.42 * n + 5.5;
+      if (!m.extra) ykSetPose('raise');
+      ykSound('gather', 0.9);
+    },
+    update(m, dt) {
+      const pal = ykPalNow(), c = _yk.chest, f = G.flight.position, R = ykRate();
+      let alive = 0;
+      for (const b of m.balls) {
+        if (m.t < b.born || b.state === 'gone') { if (b.state !== 'gone') alive++; continue; }
+        alive++;
+        if (b.state === 'orbit') {
+          const a = b.a + m.t * 1.6, r = 2.4;
+          b.p.set(c.x + Math.cos(a) * r, c.y + 1.4 + 0.3 * Math.sin(m.t * 3 + b.a), c.z + Math.sin(a) * r);
+          if (m.t > b.go) {
+            b.state = 'fly'; b.life = 0;
+            _yk.a.subVectors(f, b.p).normalize();
+            b.v.copy(_yk.a).multiplyScalar(15 + YKF.phase * 1.8);
+            ykSound('whoosh', 0.8);
+          }
+        } else {
+          b.life += dt;
+          // steer toward her, a limited turn each second
+          _yk.a.subVectors(f, b.p); const dist = _yk.a.length();
+          const sp = b.v.length(); _yk.a.multiplyScalar(sp / Math.max(dist, 1e-3));
+          b.v.lerp(_yk.a, 1 - Math.exp(-(0.9 + 0.12 * YKF.phase) * dt)).setLength(sp);
+          b.p.addScaledVector(b.v, dt);
+          const gy = landHeight(b.p.x, b.p.z);
+          if (dist < 2.3 || b.life > 4.5 || b.p.y < gy + 0.3) {
+            b.state = 'gone';
+            fxBurst(b.p.x, b.p.y, b.p.z, Math.round(46 * R), 9, 0.8, pal, { life: 0.7, sparks: 0.5 });
+            fxSparks(b.p.x, b.p.y, b.p.z, Math.round(24 * R), 14, pal);
+            for (let i = 0; i < 4; i++) fxPuff(b.p.x, b.p.y, b.p.z, (Math.random() - 0.5) * 3, 1 + Math.random() * 2, (Math.random() - 0.5) * 3, 1.4, pal <= 2 ? 0 : 7, 2.2, 0.4);
+            ykSound('boom', 0.9);
+            if (dist < 4.5) { _yk.b.subVectors(f, b.p); ykKnock(_yk.b.x, _yk.b.y + 0.5, _yk.b.z, 0.85 * (1 - dist / 6) + 0.3, 'lantern'); }
+            continue;
+          }
+        }
+        // the lantern itself: a dense ball of flame trailing more
+        const n = ykEmit('ball', 70 * R, dt);
+        for (let i = 0; i < n; i++) {
+          // the core rides with the ball; every third flame is left behind as its tail
+          const core = i % 3 !== 0, kv = core ? 1 : 0.1;
+          fxFlame(b.p.x, b.p.y, b.p.z, b.v.x * kv + (Math.random() - 0.5) * 1.6, b.v.y * kv + (Math.random() - 0.5) * 1.6 + 0.4, b.v.z * kv + (Math.random() - 0.5) * 1.6, core ? 0.62 : 0.38, pal, { life: core ? lerp(0.16, 0.26, Math.random()) : lerp(0.25, 0.4, Math.random()), drag: core ? 0 : 3, buoy: core ? 0 : 3, turb: 0.6, heat: 1, sparks: 0.12, smoke: 0.03, billow: true });
+        }
+        fxLight(b.p.x, b.p.y, b.p.z, 1.2, pal);
+      }
+      return alive === 0 || m.t > m.dur;
+    },
+  },
+
+  // a stream of flame that follows you
+  stream: {
+    start(m) {
+      m.dur = 3.0 + 0.2 * YKF.phase;
+      m.dir = new T.Vector3().subVectors(G.flight.position, _yk.chest).normalize();
+      ykSound('jet', 1, { dur: m.dur, low: true });
+    },
+    update(m, dt) {
+      const pal = ykPalNow(), f = G.flight.position, hand = _yk.hand[0];
+      // the aim lags behind where you are
+      _yk.a.subVectors(f, hand).normalize();
+      m.dir.lerp(_yk.a, 1 - Math.exp(-(1.3 + 0.15 * YKF.phase) * dt)).normalize();
+      // the right arm points along it (in her own space)
+      if (!m.extra) {
+        _yk.b.copy(m.dir); YK.pivot.worldToLocal(_yk.b.add(YK.pivot.getWorldPosition(_yk.c))).normalize();
+        ykSetPose('point', 'R', _yk.b);
+      }
+      if (m.t < 0.45) return false;
+      const live = m.t < m.dur, sp = 32 + YKF.phase * 1.5;
+      if (live) {
+        const n = ykEmit('st', 260 * ykRate(), dt);
+        for (let i = 0; i < n; i++) {
+          const jx = (Math.random() - 0.5) * 0.12, jy = (Math.random() - 0.5) * 0.12, jz = (Math.random() - 0.5) * 0.12;
+          const s2 = sp * lerp(0.8, 1.05, Math.random());
+          fxFlame(hand.x + m.dir.x * 0.3, hand.y + m.dir.y * 0.3, hand.z + m.dir.z * 0.3, (m.dir.x + jx * 1.6) * s2, (m.dir.y + jy * 1.6) * s2, (m.dir.z + jz * 1.6) * s2, 0.4, pal, { life: lerp(0.65, 0.95, Math.random()), drag: 1.1, buoy: 2.5, turb: 1.7, sparks: 0.12, smoke: 0.06, billow: Math.random() < 0.7, stretch: 0.25 });
+        }
+        // in the stream's cone?
+        const rx = f.x - hand.x, ry = f.y - hand.y, rz = f.z - hand.z, along = rx * m.dir.x + ry * m.dir.y + rz * m.dir.z;
+        if (along > 0.5 && along < 24) {
+          const px = rx - m.dir.x * along, py = ry - m.dir.y * along, pz = rz - m.dir.z * along;
+          if (Math.hypot(px, py, pz) < 1.0 + along * 0.075) ykKnock(m.dir.x, m.dir.y + 0.2, m.dir.z, 0.7, 'stream');
+        }
+        fxShimmer(hand.x + m.dir.x * 8, hand.y + m.dir.y * 8, hand.z + m.dir.z * 8, 6, 0.6);
+      }
+      return m.t > m.dur + 0.5;
+    },
+  },
+
+  // arms crossed, then flung open: a wall of fire runs out across the snow
+  ring: {
+    start(m) {
+      m.dur = 2.4; m.count = YKF.phase >= 4 ? 2 : 1; m.sent = 0;
+      if (!m.extra) ykSetPose('cross');
+      ykSound('gather', 0.7);
+    },
+    update(m, dt) {
+      const pal = ykPalNow(), c = YK.group.position, f = G.flight.position;
+      if (m.t > 0.8 && !m.flung) { m.flung = true; if (!m.extra) { ykSetPose('spread'); YK.armRate = 9; } }
+      for (let k = 0; k < m.count; k++) {
+        if (m.sent === k && m.t > 0.85 + k * 0.7) {
+          m.sent++;
+          m.rings = m.rings || [];
+          m.rings.push(ykRing(c.x, c.y, c.z, 58, 1.2, 13 + YKF.phase * 1.2, pal, 0.8 + 0.12 * YKF.phase));
+          ykSound('ring', 1);
+          fxBurst(_yk.chest.x, _yk.chest.y, _yk.chest.z, Math.round(30 * ykRate()), 8, 0.6, pal, { life: 0.6 });
+        }
+      }
+      // the wall knocks you if you are low enough where it passes
+      for (const r of (m.rings || [])) {
+        if (r.hit || r.r > r.R) continue;
+        const dh = Math.hypot(f.x - c.x, f.z - c.z), above = f.y - landHeight(f.x, f.z);
+        if (Math.abs(dh - r.r) < 1.8 && above < 3.5 + 4 * r.tall) { r.hit = true; ykKnock(f.x - c.x, 0.9 * dh, f.z - c.z, 0.9, 'ring'); }
+      }
+      if (m.t > 1.3 && YK.armRate > 6) YK.armRate = 3;
+      return m.t > 0.9 + m.count * 0.7 + 3.2;
+    },
+  },
+
+  // a funnel of fire rises round her and walks toward you
+  vortex: {
+    start(m) {
+      m.dur = 5.2 + 0.25 * YKF.phase;
+      m.p = new T.Vector3().copy(YK.group.position);
+      m.speed = 4 + YKF.phase * 0.7;
+      if (!m.extra) ykSetPose('raise');
+      ykSound('vortex', 1, { dur: m.dur });
+    },
+    update(m, dt) {
+      const pal = ykPalNow(), f = G.flight.position;
+      if (m.t > 1.0 && m.t < m.dur - 0.6) {
+        // walk toward where you are on the ground
+        const dx = f.x - m.p.x, dz = f.z - m.p.z, dl = Math.hypot(dx, dz) || 1, step = Math.min(dl, m.speed * dt);
+        m.p.x += dx / dl * step; m.p.z += dz / dl * step;
+      }
+      m.p.y = landHeight(m.p.x, m.p.z);
+      const grow = smooth(0, 1.0, m.t) * (1 - smooth(m.dur - 0.6, m.dur, m.t));
+      if (m.t < m.dur) {
+        // a funnel: three flaming arms wound round it, narrow at the snow, wide aloft, spinning as they rise
+        const H = 6 + 16 * grow, n = ykEmit('vx', 420 * ykRate() * (0.25 + 0.75 * grow), dt);
+        for (let i = 0; i < n; i++) {
+          const hh = Math.pow(Math.random(), 1.3), y0 = hh * H, r = 1.0 + 0.36 * y0 + (Math.random() - 0.5) * 0.5;
+          const arm = i % 3, a = arm * TAU / 3 + y0 * 0.22 - m.t * 5.2 + (Math.random() - 0.5) * 0.55;
+          const px = m.p.x + Math.cos(a) * r, pz = m.p.z + Math.sin(a) * r, tv = 5 + r * 1.6;
+          fxFlame(px, m.p.y + y0, pz, -Math.sin(a) * tv, 3 + Math.random() * 3, Math.cos(a) * tv, 0.42 + 0.04 * y0, pal, { life: lerp(0.3, 0.55, Math.random()), drag: 0.6, buoy: 2, turb: 0.4, sparks: 0.08, smoke: 0.04, billow: true, stretch: 0.5 });
+        }
+        if (Math.random() < dt * 8) fxPuff(m.p.x, m.p.y + H, m.p.z, 0, 3, 0, 2.5, pal <= 2 ? 0 : 7, 2.5, 0.35);
+        fxLight(m.p.x, m.p.y + 4, m.p.z, 3 * grow, pal);
+        fxShimmer(m.p.x, m.p.y + 10, m.p.z, 8, 0.6 * grow);
+        // inside the funnel: carried round and thrown up and out
+        const h = f.y - m.p.y, rr = 1.0 + 0.36 * Math.max(0, h), dh = Math.hypot(f.x - m.p.x, f.z - m.p.z);
+        if (grow > 0.5 && h > -1 && h < 6 + 16 * grow && dh < rr + 1.2) ykKnock(-(f.z - m.p.z) + (f.x - m.p.x) * 0.5, 1.2, (f.x - m.p.x) + (f.z - m.p.z) * 0.5, 0.9, 'vortex');
+      }
+      return m.t > m.dur + 1.5;
+    },
+  },
+
+  // the snow glows under you, then erupts
+  pillars: {
+    start(m) {
+      const n = 3 + Math.floor(YKF.phase * 0.8), f = G.flight.position, v = DRG.herV || _yk.d.set(0, 0, 0);
+      m.cols = [];
+      for (let i = 0; i < n; i++) {
+        const lead = 0.9, a = Math.random() * TAU, r = i === 0 ? 0 : 3 + Math.random() * 8;
+        const x = f.x + v.x * lead + Math.cos(a) * r, z = f.z + v.z * lead + Math.sin(a) * r;
+        m.cols.push({ x, z, y: landHeight(x, z), at: 0.15 * i, erupt: false, hit: false });
+      }
+      m.dur = 0.15 * n + 0.9 + 1.7;
+      if (!m.extra) ykSetPose('raise');
+      ykSound('rumble', 1, { dur: 1.0 });
+    },
+    update(m, dt) {
+      const pal = ykPalNow(), f = G.flight.position, R = ykRate();
+      for (const c of m.cols) {
+        const t = m.t - c.at;
+        if (t < 0) continue;
+        if (t < 0.9) {
+          // the warning: the snow glows and steams
+          const n = ykEmit('pw', 22 * R, dt);
+          for (let i = 0; i < n; i++) { const a = Math.random() * TAU, r = Math.random() * 2.2; fxFlame(c.x + Math.cos(a) * r, c.y + 0.05, c.z + Math.sin(a) * r, 0, 0.6, 0, 0.3, pal, { life: 0.45, buoy: 2, heat: 0.7 }); }
+          if (Math.random() < dt * 6) fxPuff(c.x, c.y + 0.2, c.z, 0, 1.2, 0, 0.9, 7, 1.8, 0.4);
+        } else if (t < 2.3) {
+          if (!c.erupt) { c.erupt = true; ykSound('boom', 0.8); fxSparks(c.x, c.y + 0.5, c.z, Math.round(26 * R), 18, pal); }
+          const k = 1 - smooth(1.8, 2.3, t);
+          const n = ykEmit('pc', 120 * R * k, dt);
+          for (let i = 0; i < n; i++) { const a = Math.random() * TAU, r = Math.sqrt(Math.random()) * 1.5; fxFlame(c.x + Math.cos(a) * r, c.y + Math.random() * 1.5, c.z + Math.sin(a) * r, Math.cos(a) * 0.8, 13 + Math.random() * 8, Math.sin(a) * 0.8, 0.9, pal, { life: lerp(0.8, 1.3, Math.random()), buoy: 5, drag: 0.5, turb: 1.6, sparks: 0.15, billow: Math.random() < 0.45 }); }
+          fxLight(c.x, c.y + 4, c.z, 2.5 * k, pal);
+          const above = f.y - c.y;
+          if (!c.hit && t < 2.0 && above > -1 && above < 24 && Math.hypot(f.x - c.x, f.z - c.z) < 2.9) { c.hit = true; ykKnock((Math.random() - 0.5), 2.5, (Math.random() - 0.5), 1, 'pillar'); }
+        }
+      }
+      return m.t > m.dur;
+    },
+  },
+};
+
+// ---------------------------------------------------------------- the prism: every colour, then purple
+function ykPrismStart() {
+  YKF.state = 'prism'; YKF.t = 0; YKF.move = null; YKF.extra = null; YKF.invuln = 6.5; YKF.spin = 0; YKF.spinV = 0;
+  YKF.orbs = [0, 1, 2, 3, 4].map((k) => ({ pal: k, p: new T.Vector3(), tilt: k * 0.6 - 1.2, a: k * TAU / 5 }));
+  ykSetPose('spread'); YK.armRate = 4;
+  ykSound('prism', 1);
+}
+function ykPrism(dt, d) {
+  const t = YKF.t, c = _yk.chest, g = YK.group.position, R = ykRate(), f = G.flight.position;
+  YKF.fireGlow = 1; YKF.float = damp(YKF.float, 0.95, 2, dt); YKF.lift = damp(YKF.lift, 1.6, 1.5, dt);
+  YKF.spinV = 9 * smooth(0.0, 1.6, t) * (1 - smooth(4.2, 5.2, t));
+  // which fire she is in: cycling through all five until the purple takes her
+  const cycle = Math.floor(t * 6) % 5;
+  YKF.phaseVis = t < 4.5 ? cycle : 6;
+  // five spiral streams from her spinning hands, one of each colour
+  if (t < 4.5) {
+    const n = ykEmit('pr', 260 * R, dt);
+    for (let i = 0; i < n; i++) {
+      const k = i % 5, a = YKF.yaw + YKF.spin + k * TAU / 5 + g.y * 0;
+      const tx = Math.cos(a), tz = -Math.sin(a), ox = Math.sin(a), oz = Math.cos(a);
+      fxFlame(c.x + ox * 0.9, c.y + (k - 2) * 0.35, c.z + oz * 0.9, (ox * 7 + tx * 6), 2.5 + (k - 2) * 0.8, (oz * 7 + tz * 6), 0.5, k, { life: lerp(0.9, 1.3, Math.random()), drag: 0.8, buoy: 2, turb: 0.5, omega: 2.2, cx: c.x, cy: c.y, cz: c.z, kr: 0.2, sparks: 0.15, smoke: 0 });
+    }
+  }
+  // five rings, one of each colour, stacked
+  if (t > 1.2 && !YKF.prRings) { YKF.prRings = true; for (let k = 0; k < 5; k++) fxEmitter(((k) => { let r = 1.5; return (dt2) => { r += 7 * dt2; const n2 = ykEmit('prr' + k, 70 * R, dt2); for (let i = 0; i < n2; i++) { const a = Math.random() * TAU; fxFlame(c.x + Math.cos(a) * r, c.y - 1.0 + k * 0.9, c.z + Math.sin(a) * r, Math.cos(a) * 2, 0.5, Math.sin(a) * 2, 0.4, k, { life: 0.5, buoy: 1.5, turb: 0.3, smoke: 0 }); } }; })(k), 2.2); }
+  // five orbs juggled round her on tilted orbits, meeting over her head
+  if (t > 0.8) {
+    const meet = smooth(3.3, 4.4, t);
+    for (const o of YKF.orbs) {
+      const a = o.a + t * 3.1, r = 3.2 * (1 - meet);
+      const x = Math.cos(a) * r, y = Math.sin(a) * r * Math.sin(o.tilt), z = Math.sin(a) * r * Math.cos(o.tilt);
+      o.p.set(c.x + x, c.y + y + meet * 2.4, c.z + z);
+      const n = ykEmit('orb' + o.pal, 55 * R, dt);
+      for (let i = 0; i < n; i++) fxFlame(o.p.x, o.p.y, o.p.z, (Math.random() - 0.5) * 1.2, (Math.random() - 0.5) * 1.2 + 0.4, (Math.random() - 0.5) * 1.2, 0.5, o.pal, { life: 0.4, drag: 2, buoy: 2, smoke: 0, sparks: 0.2 });
+    }
+  }
+  fxLight(c.x, c.y + 1, c.z, 6, t < 4.5 ? Math.floor(t * 6) % 5 : 6);
+  fxShimmer(g.x, g.y + 3, g.z, 6, 0.8);
+  // the spiral streams can still take you
+  if (t < 4.5 && Math.hypot(f.x - c.x, f.z - c.z) < 7 && Math.abs(f.y - c.y) < 3) ykKnock(f.x - c.x, 0.6, f.z - c.z, 0.7, 'prism');
+  // the purple
+  if (t > 4.5 && !YKF.prPurple) {
+    YKF.prPurple = true; YKF.phase = 6; YKF.phaseVis = 6;
+    const top = _yk.a.set(c.x, c.y + 2.4, c.z);
+    fxBurst(top.x, top.y, top.z, Math.round(140 * R), 16, 1.0, 6, { life: 1.1, sparks: 0.5 });
+    fxSparks(top.x, top.y, top.z, Math.round(70 * R), 22, 6);
+    ykRing(g.x, g.y, g.z, 40, 1.5, 18, 6, 1.4);
+    ykSound('purple', 1);
+    YKF.melt = Math.max(YKF.melt, 9);
+  }
+  if (t > 5.6) { YKF.prRings = false; YKF.prPurple = false; YKF.orbs = null; YKF.hits = 0; YKF.state = 'fight'; YKF.t = 0; YKF.cool = 0.8; YKF.invuln = 0.5; ykSetPose('low'); }
+  if (d > YKF.P.forget) ykCalm();
+}
+
+// ---------------------------------------------------------------- her fall, or her calm when you leave
+function ykCalm() { YKF.state = 'calm'; YKF.t = 0; YKF.move = null; YKF.extra = null; ykSetPose('fold'); YK.armRate = 1.2; }
+function ykFallStart() {
+  YKF.state = 'fall'; YKF.t = 0; YKF.move = null; YKF.extra = null; YKF.stats.falls++;
+  const c = _yk.chest, g = YK.group.position, R = ykRate();
+  for (let i = 0; i < 26; i++) fxPuff(g.x + (Math.random() - 0.5) * 6, g.y + Math.random() * 3, g.z + (Math.random() - 0.5) * 6, (Math.random() - 0.5) * 3, 1 + Math.random() * 2.5, (Math.random() - 0.5) * 3, 2.2, 7, 3.5, 0.5);
+  fxSparks(c.x, c.y, c.z, Math.round(60 * R), 12, 6);
+  ykSetPose('hang'); YK.armRate = 1.2;
+  ykSound('fall', 1);
+}
+function ykFall(dt, d) {
+  const t = YKF.t, fall = YKF.state === 'fall';
+  YKF.fireGlow = damp(YKF.fireGlow, 0, 2.5, dt);
+  YKF.corrupt = damp(YKF.corrupt, 0, fall ? 0.7 : 1.2, dt);
+  YKF.eyeBlack = damp(YKF.eyeBlack, 0, fall ? 0.6 : 1.0, dt);
+  YKF.float = damp(YKF.float, 0, 1.2, dt); YKF.lift = damp(YKF.lift, 0, 0.9, dt);
+  if (fall && t > 2.5) YK.lidOpen = damp(YK.lidOpen || 1, 0.05, 0.8, dt);
+  // a last few flames guttering, purple, in her palms
+  if (t < 1.8) { const n = ykEmit('gut', 20 * ykRate() * (1 - t / 1.8), dt); for (let i = 0; i < n; i++) { const h = _yk.hand[i & 1]; fxFlame(h.x, h.y, h.z, 0, 0.8, 0, 0.2, ykPalNow(), { life: 0.4, heat: 0.6 }); } }
+  if (t > (fall ? 6 : 3.5)) {
+    YKF.state = 'peace'; YKF.phase = 0; YKF.posed = false; YKF.sleep = fall ? YKF.P.rest : 6; YKF.hits = 0;
+  }
+}
+
+// ---------------------------------------------------------------- struck by a summon
+function yukiTargetable() { return YK.ready && G.started && YKF.invuln <= 0 && YKF.state !== 'fall' && YKF.state !== 'calm' && YKF.state !== 'turn' && YKF.state !== 'prism' && YKF.sleep <= 0; }
+function yukiNear(x, y, z, r) {
+  if (!yukiTargetable()) return null;
+  const g = YK.group.position, S = YK.scale, lift = YKF.lift;
+  // a column from her hem to her crown
+  const top = g.y + (1.8 + lift) * S, bot = g.y + lift * S, yy = clamp(y, bot, top);
+  const dd = Math.hypot(x - g.x, y - yy, z - g.z);
+  if (dd > r + 0.4) return null;
+  const pr = YKF.proxy; pr.hx = g.x; pr.hy = yy; pr.hz = g.z;
+  return pr;
+}
+function yukiHit(pr, kind) {
+  if (!yukiTargetable()) return false;
+  YKF.stats.struck++; YKF.flash = 1;
+  const p = YKF.proxy, pal = ykPalNow();
+  // a burst of steam and ice where she is struck
+  for (let i = 0; i < 6; i++) fxPuff(p.hx, p.hy, p.hz, (Math.random() - 0.5) * 3, 1 + Math.random() * 2, (Math.random() - 0.5) * 3, 0.9, 7, 1.6, 0.5);
+  fxSparks(p.hx, p.hy, p.hz, 20, 9, YKF.state === 'peace' ? 7 : pal);
+  ykSound('struck', 1);
+  if (YKF.state === 'peace') { ykWake(); return true; }
+  YKF.hits++; YKF.invuln = 0.6;
+  const need = YKF.P.perPhase[Math.max(0, YKF.phase - 1)];
+  if (YKF.hits >= need) {
+    if (YKF.phase < 5) ykPhase(YKF.phase + 1);
+    else if (YKF.phase === 5) ykPrismStart();
+    else ykFallStart();
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------- the camera, close on her face for the turn
+function ykCine(dur) {
+  CAM.cine = CAM.cine || { pos: new T.Vector3(), look: new T.Vector3(), blend: 0, left: 0, slow: 0 };
+  CAM.cine.left = dur; CAM.cine.dur = dur;
+}
+function ykCineUpdate(cam, dt) {
+  const c = CAM.cine;
+  if (!c) return;
+  c.left = Math.max(0, c.left - dt);
+  const want = c.left > 0.6 ? 1 : 0;
+  c.blend = damp(c.blend, want, want ? 3.2 : 2.4, dt);
+  if (c.blend < 0.003) { UP.timeScale = 1; return; }
+  // she is seen from a little below and in front, close on her face, then drawing back as she rises
+  const g = YK.group, a = g.rotation.y + YKF.yaw, S = YK.scale;
+  const k = 1 - c.left / (c.dur || 3.4);
+  const hy = g.position.y + (2.02 / 1.25 + YKF.lift) * S * 1.0;
+  const dist = lerp(0.72, 3.2, smooth(0.45, 1.0, k));
+  c.pos.set(g.position.x + Math.sin(a + 0.18) * dist, hy + 0.02 - 0.45 * smooth(0.45, 1, k), g.position.z + Math.cos(a + 0.18) * dist);
+  c.look.set(g.position.x, hy + 0.01 - 0.65 * smooth(0.5, 1, k), g.position.z);
+  cam.position.lerp(c.pos, c.blend);
+  const q0 = cam.quaternion.clone(); cam.lookAt(c.look); const q1 = cam.quaternion.clone();
+  cam.quaternion.copy(q0).slerp(q1, c.blend);
+  // a moment of slow time while her eyes fill
+  UP.timeScale = lerp(1, 0.55, c.blend * (1 - smooth(0.7, 1.0, k)));
+}
+
+// ---------------------------------------------------------------- the sounds of fire (40 audio's kit)
+function audioFire(kind, s, o) {
+  o = o || {};
+  flyEvent('fire', s, { f: kind, pan: o.pan || 0, dur: o.dur, pal: o.pal });
+  const t = audioAt();
+  if (t >= 0 && s > 0.01) { try { playFire(AUD.kit, t + (o.delay || 0), kind, s, o); } catch (e) { warn('fire sound', e); } }
+}
+function playFire(kit, t0, kind, s, o) {
+  const ctx = kit.ctx, out = ctx.createGain(), A = (AP.fire || 0.55) * s;
+  out.gain.value = A; panned(kit, out, o.pan || 0);
+  const send = ctx.createGain(); send.gain.value = 0.35; out.connect(send); send.connect(kit.reverbIn);
+  const hot = (o.pal == null ? 1 : o.pal) / 6;                 // hotter fires hiss more and rumble less
+  const crackle = (dur, rate, a) => { const n = Math.round(dur * rate); for (let i = 0; i < n; i++) { const tt = t0 + Math.random() * dur, f0 = 1800 + Math.random() * 4000; glassAir(kit, out, tt, 0.012 + Math.random() * 0.02, 'bandpass', f0, f0 * 0.7, 3, a * (0.4 + Math.random()), 0.1); } };
+  if (kind === 'roar') {
+    const dur = o.dur || 0.7;
+    glassAir(kit, out, t0, dur, 'lowpass', 260 + 300 * hot, 380 + 500 * hot, 0.7, 0.55, 0.45);
+    glassAir(kit, out, t0, dur, 'bandpass', 900 + 1200 * hot, 1100 + 1500 * hot, 0.6, 0.12 + 0.12 * hot, 0.5);
+    crackle(dur, 16 - 8 * hot, 0.12);
+  } else if (kind === 'ignite') {
+    glassAir(kit, out, t0, 1.1, 'lowpass', 120, 1600, 0.8, 1.0, 0.15);
+    glassKnock(kit, out, t0, 95, 36, 0.6, 0.8);
+    crackle(1.0, 30, 0.18);
+  } else if (kind === 'phase') {
+    glassAir(kit, out, t0, 1.2, 'lowpass', 150, 2400, 0.8, 0.9, 0.2);
+    glassKnock(kit, out, t0, 80, 30, 0.7, 0.9);
+    glassChord(kit, out, t0, 1.0, [196, 233, 294].map((x) => x * (1 + hot * 0.5)), 1.06, 0.035);
+  } else if (kind === 'gather') {
+    glassAir(kit, out, t0, 0.7, 'bandpass', 300, 1400, 1.2, 0.4, 0.85);
+  } else if (kind === 'jet') {
+    const dur = o.dur || 2.5;
+    glassAir(kit, out, t0, dur, 'bandpass', o.low ? 700 : 1000, o.low ? 900 : 1400, 0.7, 0.55, 0.12);
+    glassAir(kit, out, t0, dur, 'lowpass', 300, 260, 0.7, 0.5, 0.1);
+    crackle(dur, 22, 0.14);
+  } else if (kind === 'whoosh') {
+    glassAir(kit, out, t0, 0.55, 'bandpass', 380, 2200, 1.3, 0.6, 0.5);
+  } else if (kind === 'boom') {
+    glassKnock(kit, out, t0, 85, 28, 0.9, 1.0);
+    glassAir(kit, out, t0, 1.0, 'lowpass', 2400, 180, 0.7, 1.0, 0.04);
+    crackle(0.8, 40, 0.2);
+  } else if (kind === 'ring') {
+    glassKnock(kit, out, t0, 70, 30, 0.8, 0.9);
+    glassAir(kit, out, t0, 1.6, 'lowpass', 900, 300, 0.7, 0.8, 0.12);
+  } else if (kind === 'vortex') {
+    const dur = o.dur || 5;
+    glassBeat(kit, out, t0, dur, 520, 0.9, 2.5, 6.5, 0.5);
+    glassAir(kit, out, t0, dur, 'lowpass', 200, 600, 0.7, 0.6, 0.4);
+  } else if (kind === 'rumble') {
+    glassAir(kit, out, t0, o.dur || 1, 'lowpass', 90, 260, 0.9, 0.8, 0.9);
+  } else if (kind === 'sizzle') {
+    glassAir(kit, out, t0, 0.5, 'highpass', 3500, 6000, 0.7, 0.5, 0.05);
+    crackle(0.4, 50, 0.25);
+  } else if (kind === 'struck') {
+    glassAir(kit, out, t0, 0.8, 'highpass', 2500, 5000, 0.6, 0.6, 0.05);
+    glassPing(kit, out, t0, 1580, 0.2, 0.5, 3);
+  } else if (kind === 'turn') {
+    // her change: a low dark cluster rising, a breath drawn in
+    glassChord(kit, out, t0, 3.2, [55, 58.3, 82.4], 1.12, 0.09);
+    glassAir(kit, out, t0 + 0.2, 2.6, 'bandpass', 900, 2600, 2.5, 0.22, 0.75);
+  } else if (kind === 'crack') {
+    glassKnock(kit, out, t0, 2400, 900, 0.12, 0.5);
+    glassAir(kit, out, t0, 0.3, 'highpass', 2000, 5000, 0.8, 0.4, 0.02);
+  } else if (kind === 'prism') {
+    glassChord(kit, out, t0, 4.4, [262, 330, 392, 523, 659], 1.5, 0.05);
+    glassBeat(kit, out, t0, 4.4, 900, 1.2, 4, 14, 0.25);
+  } else if (kind === 'purple') {
+    glassKnock(kit, out, t0, 60, 22, 1.4, 1.0);
+    glassAir(kit, out, t0, 2.2, 'lowpass', 3000, 160, 0.7, 1.0, 0.03);
+    glassChord(kit, out, t0, 2.6, [73.4, 87.3, 110, 146.8], 1.0, 0.06);
+  } else if (kind === 'fall') {
+    glassAir(kit, out, t0, 3.5, 'highpass', 2600, 1400, 0.6, 0.7, 0.05);
+    glassPing(kit, out, t0 + 0.6, 1320, 0.35, 1.4, 3);
+  }
+}
+
+// ============================================================================
+// 66 fire — flame, smoke, embers, and the light they throw.
+//
+// Fire here is a cloud of small soft flames, each a quad that faces the eye and
+// is shaped every frame by two drifting layers of noise, so no two frames of a
+// flame are the same. A flame is born hot and cools as it rises: its colour is
+// taken from its temperature along one of eight palettes (red, orange, yellow,
+// white and blue fire for the snow princess's five stages, green foxfire for the
+// spirit foxes, the deep purple of her last stage, and the pale grey of steam), so the core of a flame is
+// always hotter and paler than its tips, as it is in a real one.
+//
+// Nothing about a particle is stepped on the processor. When one is born its
+// starting point, speed, drag, lift, swirl and life are written once into a ring
+// of instance attributes; the vertex shader works out where it is at any age
+// from those alone. So a thousand flames cost a few dozen numbers each when
+// they are born and nothing afterward.
+//
+// The flames are drawn after the air pass (70 post): the storm's fog is added
+// from the depth of whatever lies behind each pixel, and fire, being light, would
+// otherwise be fogged as if it stood on the far hill behind it. Here each flame
+// is dimmed by its own distance instead, fades where it meets the ground (it
+// reads the scene's depth), and still goes through the bloom.
+//
+// A point light follows the strongest fire, and its flicker lights the snow,
+// the princess and whatever flies near.
+// ============================================================================
+
+const FX = {
+  ready: false, scene: null, flame: null, smoke: null, ember: null, light: null, t: 0, noise: null,
+  lightWant: 0, lightPos: null, lightCol: null, lightPal: 0, shimmer: [], spawned: 0, emitters: [],
+  P: {
+    flame: { low: 900, medium: 1700, high: 2600 },
+    smoke: { low: 260, medium: 520, high: 820 },
+    ember: { low: 300, medium: 600, high: 1000 },
+  },
+};
+// palettes: tip, body, core (linear light) and a brightness for each
+const FX_PAL = [
+  // 0 red: dull red tips, cherry body, an orange-red heart
+  [[0.20, 0.012, 0.002], [0.88, 0.10, 0.010], [1.00, 0.30, 0.045], 1.05],
+  // 1 orange
+  [[0.40, 0.035, 0.004], [1.00, 0.24, 0.025], [1.00, 0.56, 0.13], 1.05],
+  // 2 yellow
+  [[0.62, 0.13, 0.008], [1.00, 0.55, 0.07], [1.00, 0.86, 0.42], 1.12],
+  // 3 white: a white core with the faintest gold at the edge
+  [[0.95, 0.50, 0.14], [1.00, 0.84, 0.55], [1.00, 0.98, 0.94], 1.22],
+  // 4 blue: blue-white core, deep blue body, violet-blue tips
+  [[0.05, 0.03, 0.42], [0.09, 0.27, 1.00], [0.55, 0.78, 1.00], 1.32],
+  // 5 foxfire: the spirit foxes' cold green
+  [[0.01, 0.16, 0.06], [0.12, 0.90, 0.40], [0.70, 1.00, 0.82], 1.2],
+  // 6 deep purple: the princess's last fire (a colour no real flame reaches by heat alone)
+  [[0.08, 0.00, 0.17], [0.34, 0.02, 0.80], [0.74, 0.40, 1.00], 1.35],
+  // 7 steam (smoke only)
+  [[0.55, 0.58, 0.62], [0.72, 0.75, 0.80], [0.85, 0.87, 0.90], 1.0],
+  // 8 rose smoke (the smoke fish's trail; smoke only)
+  [[0.60, 0.22, 0.40], [0.90, 0.40, 0.62], [1.00, 0.70, 0.82], 1.0],
+  // 9 spare: pale gold
+  [[0.50, 0.32, 0.08], [0.95, 0.75, 0.35], [1.00, 0.95, 0.80], 1.2],
+];
+const FX_PAL_NAMES = ['red', 'orange', 'yellow', 'white', 'blue', 'foxfire', 'purple', 'steam', 'rose smoke', 'gold'];
+
+// one particle's description, filled in and handed to fxSpawn (reused, never reallocated)
+const FXS = {
+  px: 0, py: 0, pz: 0, vx: 0, vy: 0, vz: 0, life: 1,
+  cx: 0, cy: 0, cz: 0, omega: 0, kr: 0,
+  size0: 0.4, size1: 1.0, heat: 1, seed: 0,
+  drag: 0, buoy: 0, turb: 0, pal: 0, alpha: 1, stretch: 0, spin: 1, delay: 0, wind: 1,
+};
+function fxSpec() {
+  const s = FXS;
+  s.px = s.py = s.pz = s.vx = s.vy = s.vz = 0; s.life = 1;
+  s.cx = s.cy = s.cz = 0; s.omega = 0; s.kr = 0;
+  s.size0 = 0.4; s.size1 = 1.0; s.heat = 1; s.seed = Math.random();
+  s.drag = 0; s.buoy = 0; s.turb = 0; s.pal = 0; s.alpha = 1; s.stretch = 0; s.spin = 1; s.delay = 0; s.wind = 1;
+  return s;
+}
+
+function fxNoiseTexture(n) {
+  // two layers of tileable noise: soft billows (r), ridged tongues (g), and a third soft layer (b)
+  const data = new Uint8Array(n * n * 4);
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    const u = x / n * 8, v = y / n * 8, i = (y * n + x) * 4;
+    data[i] = Math.round(255 * fbm2(u, v, 4, 11, 8));
+    data[i + 1] = Math.round(255 * ridged2(u, v, 4, 23, 8));
+    data[i + 2] = Math.round(255 * fbm2(u * 0.5 + 3.1, v * 0.5 + 7.7, 3, 37, 4));
+    data[i + 3] = 255;
+  }
+  const tex = new T.DataTexture(data, n, n);
+  tex.wrapS = tex.wrapT = 1000 /* repeat */; tex.magFilter = 1006 /* linear */; tex.minFilter = 1008 /* linear, mipmapped */;
+  tex.generateMipmaps = true; tex.needsUpdate = true;
+  return tex;
+}
+
+const FX_VERT = /* glsl */ `
+  attribute vec4 iA; attribute vec4 iB; attribute vec4 iC; attribute vec4 iD; attribute vec4 iE; attribute vec4 iF;
+  uniform float uTime; uniform vec3 uWind;
+  varying vec2 vUv; varying float vAge; varying float vHeat; varying float vSeed; varying float vViewZ; varying float vAlpha; varying float vPal;
+  vec3 at(float age) {
+    vec3 p = iA.xyz;
+    float om = iC.w, kr = iE.w;
+    if (om != 0.0 || kr != 0.0) {
+      vec2 r = p.xz - iC.xz; float ang = om * age, cs = cos(ang), sn = sin(ang);
+      r = vec2(cs * r.x - sn * r.y, sn * r.x + cs * r.y) * max(0.0, 1.0 + kr * age);
+      p.xz = iC.xz + r;
+    }
+    float drag = iE.x;
+    float k = drag > 0.001 ? (1.0 - exp(-drag * age)) / drag : age;
+    p += iB.xyz * k;
+    p.y += 0.5 * iE.y * age * age;
+    p += uWind * (age * iF.w);
+    float s = iD.w * 37.0;
+    p += iE.z * age * vec3(sin(age * 3.1 + s + p.y * 0.7), 0.45 * sin(age * 2.3 + s * 1.7), cos(age * 2.7 + s * 0.6 + p.x * 0.7));
+    return p;
+  }
+  void main() {
+    float age = uTime - iA.w, life = iB.w, a = age / life;
+    if (age < 0.0 || a >= 1.0) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); vAge = 2.0; return; }
+    vec3 p = at(age);
+    vec4 mv = modelViewMatrix * vec4(p, 1.0);
+    float size = mix(iD.x, iD.y, sqrt(a));
+    vec2 c = position.xy;
+    bool billow = iD.w >= 2.0;
+    #if defined(FX_FLAME) || defined(FX_EMBER)
+    if (billow && iF.z > 0.0) {
+      vec4 mv0 = modelViewMatrix * vec4(at(max(age - 0.05, 0.0)), 1.0);
+      vec2 d = mv.xy - mv0.xy; float l = length(d);
+      vec2 ax = l > 1e-5 ? d / l : vec2(0.0, 1.0);
+      c = vec2(c.x, c.y * (1.0 + iF.z * l * 5.0));
+      c = vec2(ax.y, -ax.x) * c.x + ax * c.y;
+    } else if (billow) {
+      float rot = fract(iD.w) * 6.2832 + age * (fract(iD.w) - 0.5) * 1.6;
+      float cs = cos(rot), sn = sin(rot);
+      c = vec2(cs * c.x - sn * c.y, sn * c.x + cs * c.y);
+    } else {
+      // along its own motion on the screen: a tongue's tip points the way its gas goes (up, unless thrown)
+      vec4 mv0 = modelViewMatrix * vec4(at(max(age - 0.05, 0.0)), 1.0);
+      vec2 d = mv.xy - mv0.xy; float l = length(d);
+      vec2 mdir = l > 1e-5 ? d / l : vec2(0.0, 1.0);
+      // a thrown flame points the way it flies; any other leans with its motion but still burns upward
+      float follow = iF.z > 0.0 ? 1.0 : 0.32;
+      vec2 ax = normalize(mix(vec2(0.0, 1.0), mdir, follow * smoothstep(0.004, 0.03, l)) + vec2(0.0, 1e-4));
+      #if defined(FX_FLAME)
+        float st = 1.0 + iF.z * l * 4.0;
+        c = vec2(c.x, c.y * 1.55 * st + 0.45);
+      #else
+        float st = 1.0 + iF.z * l * 6.0;
+        c = vec2(c.x, c.y * st);
+      #endif
+      c = vec2(ax.y, -ax.x) * c.x + ax * c.y;
+    }
+    #else
+      float rot = iD.w * 6.2832 + age * (iD.w - 0.5) * 1.2 * iF.y;
+      float cs = cos(rot), sn = sin(rot);
+      c = vec2(cs * c.x - sn * c.y, sn * c.x + cs * c.y);
+    #endif
+    mv.xy += c * size;
+    gl_Position = projectionMatrix * mv;
+    vUv = position.xy * 0.5 + 0.5; vAge = a; vHeat = iD.z; vSeed = iD.w; vViewZ = -mv.z;
+    vAlpha = iF.x - floor(iF.x);       // alpha in the fraction, palette in the whole part
+    vPal = floor(iF.x);
+  }`;
+
+const FX_FRAG = /* glsl */ `
+  uniform sampler2D tNoise; uniform sampler2D tDepth; uniform vec2 uRes; uniform float uNear; uniform float uFar;
+  uniform float uTime; uniform float uFogK; uniform float uSoft;
+  uniform vec3 uTip[10]; uniform vec3 uBody[10]; uniform vec3 uCore[10]; uniform float uBright[10];
+  varying vec2 vUv; varying float vAge; varying float vHeat; varying float vSeed; varying float vViewZ; varying float vAlpha; varying float vPal;
+  vec3 palette(float h) {
+    int i = int(vPal + 0.5);
+    vec3 tip = uTip[0], body = uBody[0], core = uCore[0]; float br = uBright[0];
+    for (int k = 1; k < 10; k++) if (k == i) { tip = uTip[k]; body = uBody[k]; core = uCore[k]; br = uBright[k]; }
+    vec3 c = h < 0.5 ? mix(tip * 0.25, tip, h * 2.0) : (h < 0.8 ? mix(tip, body, (h - 0.5) / 0.3) : mix(body, core, (h - 0.8) / 0.2));
+    return c * br;
+  }
+  float sceneDepth() {
+    float d = texture2D(tDepth, gl_FragCoord.xy / uRes).r;
+    return 2.0 * uNear * uFar / (uFar + uNear - (d * 2.0 - 1.0) * (uFar - uNear));
+  }
+  void main() {
+    if (vAge > 1.5) discard;
+    vec2 q = vUv - 0.5;
+    float soft = clamp((sceneDepth() - vViewZ) / uSoft, 0.0, 1.0);
+    if (soft <= 0.0) discard;
+    float fog = exp(-uFogK * vViewZ);
+      // (the flame's noise is read at full detail at any size: from a blurred mip a small flame would lose its licks and turn into a cone)
+    #if defined(FX_FLAME)
+      float seed = fract(vSeed);
+      float t = uTime * (0.75 + 0.5 * seed) + seed * 17.0;
+      float life = smoothstep(0.0, 0.08, vAge) * (1.0 - smoothstep(0.55, 1.0, vAge));
+      float body, dens, h2;
+      if (vSeed >= 2.0) {
+        // A billow of flame: a ball of burning gas rolling over itself, torn at its edge, its gaps dark
+        vec2 q = vUv - 0.5;
+        vec4 b1 = textureLod(tNoise, vUv * 0.55 + vec2(seed * 3.1, seed * 1.7 - t * 0.22), 0.0);
+        vec4 b2 = textureLod(tNoise, vUv * 1.25 + vec2(seed * 5.7 + t * 0.07, -t * 0.45), 0.0);
+        vec4 b3 = textureLod(tNoise, vUv * 2.4 + vec2(-seed * 2.3, -t * 0.8), 0.0);
+        float n = b1.r * 0.55 + b2.g * 0.3 + b3.b * 0.15;
+        body = 1.0 - length(q) * 2.25 + (n - 0.5) * 1.25 + (b2.r - 0.5) * 0.35;
+        dens = smoothstep(0.0, 0.42, body) * life * 1.35;
+        if (dens < 0.004) discard;
+        h2 = clamp(vHeat * (1.0 - 0.75 * vAge) * (0.35 + 0.85 * smoothstep(0.05, 0.85, body)), 0.0, 1.0);
+      } else {
+        // A tongue of flame. vUv.y runs from the root (0) to the tip (1). Turbulence scrolls up through it,
+        // pushing it sideways more the higher it goes and tearing its top into licks; its edge is kept crisp,
+        // so overlapping tongues stay tongues instead of melting into one glow.
+        vec4 n1 = textureLod(tNoise, vec2(vUv.x * 0.36 + seed * 3.71, vUv.y * 0.16 - t * 0.30), 0.0);
+        vec4 n2 = textureLod(tNoise, vec2(vUv.x * 0.70 - seed * 2.13, vUv.y * 0.34 - t * 0.62), 0.0);
+        vec4 n3 = textureLod(tNoise, vec2(vUv.x * 1.20 + seed * 5.3, vUv.y * 0.62 - t * 1.05), 0.0);
+        float h = vUv.y, x = (vUv.x - 0.5) * 2.0 * mix(0.8, 1.3, fract(seed * 7.31));
+        float sway = (n1.r - 0.5) * 2.0 * h * h + (n2.b - 0.5) * 0.5 * h;
+        body = pow(max(1.0 - h, 0.0), 0.65) * 1.2 - abs(x + sway) * (1.0 + 1.3 * h) - 0.1;
+        float tear = (n2.g - 0.5) * 1.1 + (n3.r - 0.5) * 0.5 + (n1.g - 0.5) * 0.6 * h;
+        body += tear * (0.25 + 1.4 * h * h);
+        body *= smoothstep(-0.02, 0.16, h);
+        dens = smoothstep(0.0, 0.40, body) * life;
+        if (dens < 0.004) discard;
+        h2 = clamp(vHeat * (1.0 - 0.7 * vAge) * (0.45 + 0.75 * smoothstep(0.05, 0.75, body)), 0.0, 1.0);
+      }
+      vec3 col = palette(h2) * dens * vAlpha * 0.42;
+      gl_FragColor = vec4(col * soft * fog, 1.0);
+    #elif defined(FX_EMBER)
+      float r = length(q * vec2(2.2, 1.0)) * 2.0;
+      float dens = smoothstep(1.0, 0.0, r) * (1.0 - smoothstep(0.6, 1.0, vAge));
+      float flick = 0.65 + 0.35 * sin(uTime * 23.0 + vSeed * 40.0);
+      vec3 col = palette(clamp(vHeat * (1.0 - 0.5 * vAge), 0.0, 1.0)) * dens * flick * vAlpha * 1.6;
+      gl_FragColor = vec4(col * soft * fog, 1.0);
+    #else
+      // smoke and steam: soft billows that thin as they spread
+      vec4 n1 = texture2D(tNoise, vUv * 0.6 + vec2(vSeed * 5.3, vSeed * 2.1 - uTime * 0.08));
+      float r = length(q) * 2.0;
+      float shape = smoothstep(1.0, 0.1, r + (n1.b - 0.5) * 0.8 + (n1.r - 0.5) * 0.4);
+      float a = shape * smoothstep(0.0, 0.15, vAge) * (1.0 - smoothstep(0.35, 1.0, vAge)) * vAlpha;
+      int i = int(vPal + 0.5);
+      vec3 tint = vec3(0.045, 0.040, 0.044);
+      vec3 glow = uBody[0];
+      for (int k = 1; k < 10; k++) if (k == i) glow = uBody[k];
+      if (i == 7) tint = vec3(0.34, 0.36, 0.40);
+      if (i == 8) tint = vec3(0.42, 0.17, 0.30);
+      vec3 col = mix(tint + glow * 0.45 * (1.0 - smoothstep(0.0, 0.35, vAge)) * vHeat, tint, smoothstep(0.0, 0.45, vAge));
+      gl_FragColor = vec4(col * fog, a * soft * mix(0.35, 1.0, fog));
+    #endif
+  }`;
+
+function fxLayer(name, n, kind) {
+  // (the game's three.js has no InstancedBufferGeometry: a plain geometry that says it is one is drawn the same way)
+  const base = new T.BufferGeometry(); base.isInstancedBufferGeometry = true; base.instanceCount = n;
+  base.setAttribute('position', new T.Float32BufferAttribute([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0], 3));
+  base.setIndex([0, 1, 2, 0, 2, 3]);
+  const L = { name, n, head: 0, d0: 0, dn: 0, geo: base, attrs: [] };
+  for (const key of ['iA', 'iB', 'iC', 'iD', 'iE', 'iF']) {
+    const arr = new Float32Array(n * 4);
+    if (key === 'iA') for (let i = 0; i < n; i++) arr[i * 4 + 3] = -1e6;        // born long ago: dead
+    if (key === 'iB') for (let i = 0; i < n; i++) arr[i * 4 + 3] = 1;
+    const at = new T.InstancedBufferAttribute(arr, 4); at.setUsage(35048 /* dynamic */);
+    base.setAttribute(key, at); L.attrs.push(at); L[key] = arr;
+  }
+  base.instanceCount = n;
+  const uniforms = {
+    uTime: { value: 0 }, uWind: { value: new T.Vector3() }, tNoise: { value: FX.noise },
+    tDepth: { value: null }, uRes: { value: new T.Vector2(1, 1) }, uNear: { value: 0.1 }, uFar: { value: 1000 },
+    uFogK: { value: 0.002 }, uSoft: { value: kind === 'smoke' ? 1.4 : 0.6 },
+    uTip: { value: FX_PAL.map((p) => new T.Vector3(...p[0])) }, uBody: { value: FX_PAL.map((p) => new T.Vector3(...p[1])) },
+    uCore: { value: FX_PAL.map((p) => new T.Vector3(...p[2])) }, uBright: { value: FX_PAL.map((p) => p[3]) },
+  };
+  const mat = new T.ShaderMaterial({
+    uniforms, vertexShader: FX_VERT, fragmentShader: FX_FRAG,
+    defines: kind === 'flame' ? { FX_FLAME: 1 } : kind === 'ember' ? { FX_EMBER: 1 } : { FX_SMOKE: 1 },
+    transparent: true, depthWrite: false, depthTest: false,
+    blending: kind === 'smoke' ? 1 /* normal */ : 2 /* additive */,
+  });
+  const mesh = new T.Mesh(base, mat);
+  mesh.frustumCulled = false; mesh.name = 'violet-fx-' + name;
+  mesh.renderOrder = kind === 'smoke' ? 1 : kind === 'flame' ? 2 : 3;
+  L.mesh = mesh; L.mat = mat; L.kind = kind;
+  return L;
+}
+
+function setupFire() {
+  const tier = UP.tier.name;
+  FX.noise = fxNoiseTexture(128);
+  FX.scene = new T.Scene();
+  FX.flame = fxLayer('flame', FX.P.flame[tier], 'flame');
+  FX.smoke = fxLayer('smoke', FX.P.smoke[tier], 'smoke');
+  FX.ember = fxLayer('ember', FX.P.ember[tier], 'ember');
+  FX.scene.add(FX.smoke.mesh, FX.flame.mesh, FX.ember.mesh);
+  // the fire's light: in the scene from the start (at nothing), so no material has to be built twice
+  if (tier !== 'low') {
+    FX.light = new T.PointLight(0xff8040, 0, 70, 2);
+    FX.light.position.set(0, -500, 0);
+    G.scene.add(FX.light);
+  }
+  FX.lightPos = new T.Vector3(0, -500, 0); FX.lightCol = new T.Color(1, 0.5, 0.2);
+  FX.ready = true;
+}
+
+// write one particle (from FXS) into a layer's ring
+function fxSpawn(L, s) {
+  if (!L) return;
+  const i = L.head, j = i * 4;
+  L.head = (i + 1) % L.n;
+  if (L.dn === 0) L.d0 = i;
+  L.dn = Math.min(L.n, L.dn + 1);
+  const A = L.iA, B = L.iB, C = L.iC, D = L.iD, E = L.iE, F = L.iF;
+  A[j] = s.px; A[j + 1] = s.py; A[j + 2] = s.pz; A[j + 3] = FX.t + s.delay;
+  B[j] = s.vx; B[j + 1] = s.vy; B[j + 2] = s.vz; B[j + 3] = s.life;
+  C[j] = s.cx; C[j + 1] = s.cy; C[j + 2] = s.cz; C[j + 3] = s.omega;
+  D[j] = s.size0; D[j + 1] = s.size1; D[j + 2] = s.heat; D[j + 3] = s.seed;
+  E[j] = s.drag; E[j + 1] = s.buoy; E[j + 2] = s.turb; E[j + 3] = s.kr;
+  F[j] = Math.floor(s.pal) + Math.min(0.999, Math.max(0, s.alpha)); F[j + 1] = s.spin; F[j + 2] = s.stretch; F[j + 3] = s.wind;
+  FX.spawned++;
+}
+
+function fxFlush(L) {
+  if (!L.dn) return;
+  const n = L.n, d0 = L.d0, dn = L.dn;
+  for (const at of L.attrs) {
+    if (dn >= n) at.addUpdateRange(0, n * 4);
+    else if (d0 + dn <= n) at.addUpdateRange(d0 * 4, dn * 4);
+    else { at.addUpdateRange(d0 * 4, (n - d0) * 4); at.addUpdateRange(0, (d0 + dn - n) * 4); }
+    at.needsUpdate = true;
+  }
+  L.dn = 0;
+}
+
+// ---------------------------------------------------------------- emitters
+// A flame of fire: one particle of flame, now and then a spark, and above it smoke as it dies (none for the hottest fires)
+function fxFlame(x, y, z, vx, vy, vz, size, pal, o) {
+  const s = fxSpec();
+  s.px = x + (Math.random() - 0.5) * size * 0.4; s.py = y + (Math.random() - 0.5) * size * 0.3; s.pz = z + (Math.random() - 0.5) * size * 0.4;
+  s.vx = vx; s.vy = vy; s.vz = vz;
+  s.life = (o && o.life) || lerp(0.55, 1.0, Math.random());
+  s.size0 = size * lerp(0.45, 0.75, Math.random()); s.size1 = size * lerp(1.0, 1.5, Math.random());
+  s.heat = (o && o.heat != null ? o.heat : 1) * lerp(0.85, 1.0, Math.random());
+  if (o && o.billow) s.seed += 2;
+  s.drag = (o && o.drag != null) ? o.drag : 1.6; s.buoy = (o && o.buoy != null) ? o.buoy : 5.5; s.turb = (o && o.turb != null) ? o.turb : 0.8;
+  s.pal = pal; s.alpha = (o && o.alpha) || 0.9; s.stretch = (o && o.stretch) || 0; s.wind = (o && o.wind != null) ? o.wind : 0.5;
+  if (o && o.omega) { s.omega = o.omega; s.cx = o.cx; s.cy = o.cy; s.cz = o.cz; s.kr = o.kr || 0; }
+  fxSpawn(FX.flame, s);
+  if (Math.random() < ((o && o.sparks) != null ? o.sparks : 0.16)) {
+    const e = fxSpec();
+    e.px = s.px; e.py = s.py; e.pz = s.pz;
+    e.vx = vx * 0.8 + (Math.random() - 0.5) * 5; e.vy = vy * 0.8 + 2 + Math.random() * 5; e.vz = vz * 0.8 + (Math.random() - 0.5) * 5;
+    e.life = lerp(0.8, 2.0, Math.random()); e.size0 = e.size1 = lerp(0.025, 0.06, Math.random()) * Math.max(1, size * 0.5);
+    e.heat = 1; e.drag = 1.2; e.buoy = 2.5; e.turb = 1.4; e.pal = pal; e.alpha = 0.95; e.stretch = 1.2; e.wind = 0.8;
+    fxSpawn(FX.ember, e);
+  }
+  const smoke = (o && o.smoke != null) ? o.smoke : (pal <= 1 ? 0.45 : pal === 2 ? 0.25 : pal === 3 ? 0.08 : 0);
+  if (Math.random() < smoke) {
+    const m = fxSpec();
+    m.px = s.px; m.py = s.py + size * 0.5; m.pz = s.pz;
+    m.vx = vx * 0.4; m.vy = vy * 0.4 + 1.5; m.vz = vz * 0.4;
+    m.life = lerp(1.8, 3.2, Math.random()); m.delay = s.life * 0.45;
+    m.size0 = size * 0.8; m.size1 = size * lerp(2.5, 3.6, Math.random());
+    m.heat = 0.8; m.drag = 1.2; m.buoy = 1.6; m.turb = 0.9; m.pal = pal; m.alpha = 0.55; m.wind = 1.0;
+    fxSpawn(FX.smoke, m);
+  }
+}
+
+// a puff of steam or smoke on its own
+function fxPuff(x, y, z, vx, vy, vz, size, pal, life, alpha) {
+  const m = fxSpec();
+  m.px = x; m.py = y; m.pz = z; m.vx = vx; m.vy = vy; m.vz = vz;
+  m.life = life || 2.4; m.size0 = size * 0.6; m.size1 = size * 2.4; m.heat = 0.6;
+  m.drag = 1.0; m.buoy = 1.2; m.turb = 0.7; m.pal = pal; m.alpha = alpha || 0.5; m.wind = 1.0;
+  fxSpawn(FX.smoke, m);
+}
+
+// a spray of sparks
+function fxSparks(x, y, z, n, speed, pal) {
+  for (let i = 0; i < n; i++) {
+    const e = fxSpec(), a = Math.random() * TAU, u = Math.random() * 2 - 1, r = Math.sqrt(1 - u * u), v = speed * lerp(0.4, 1.0, Math.random());
+    e.px = x; e.py = y; e.pz = z; e.vx = Math.cos(a) * r * v; e.vy = Math.abs(u) * v * 0.8 + 2; e.vz = Math.sin(a) * r * v;
+    e.life = lerp(0.6, 1.6, Math.random()); e.size0 = e.size1 = lerp(0.03, 0.08, Math.random());
+    e.heat = 1; e.drag = 1.6; e.buoy = -4; e.turb = 0.8; e.pal = pal; e.alpha = 0.95; e.stretch = 1.4; e.wind = 0.4;
+    fxSpawn(FX.ember, e);
+  }
+}
+
+// a ball of fire from (x,y,z) outward in all directions
+function fxBurst(x, y, z, n, speed, size, pal, o) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * TAU, u = Math.random() * 2 - 1, r = Math.sqrt(1 - u * u), v = speed * lerp(0.3, 1.0, Math.random());
+    fxFlame(x, y, z, Math.cos(a) * r * v, u * v * 0.7 + v * 0.25, Math.sin(a) * r * v, size, pal, Object.assign({ drag: 2.2, buoy: 4, turb: 1.2, life: lerp(0.5, 1.1, Math.random()), sparks: 0.25, billow: true }, o));
+  }
+}
+
+// ---------------------------------------------------------------- per frame
+// fires that burn on their own for a while: { fn(dt, age), left }
+function fxEmitter(fn, dur) { const e = { fn, left: dur, age: 0 }; FX.emitters.push(e); return e; }
+
+function updateFire(dt) {
+  if (!FX.ready) return;
+  FX.t = UP.clock;
+  for (let i = FX.emitters.length - 1; i >= 0; i--) {
+    const e = FX.emitters[i];
+    e.age += dt; e.left -= dt;
+    try { e.fn(dt, e.age); } catch (err) { warn('fx emitter', err); e.left = 0; }
+    if (e.left <= 0) FX.emitters.splice(i, 1);
+  }
+  // the light: toward whatever the fire asked for this frame, flickering
+  if (FX.light) {
+    const fl = 0.82 + 0.1 * Math.sin(FX.t * 17.3) + 0.06 * Math.sin(FX.t * 31.7 + 1.3) + 0.04 * Math.sin(FX.t * 7.1);
+    const want = FX.lightWant;
+    FX.light.intensity = damp(FX.light.intensity, want * fl, 10, dt);
+    FX.light.position.lerp(FX.lightPos, 1 - Math.exp(-8 * dt));
+    FX.light.color.lerp(FX.lightCol, 1 - Math.exp(-4 * dt));
+  }
+  FX.lightWant = 0;
+}
+
+// asked for by a fire, each frame it burns: the light goes to the strongest
+function fxLight(x, y, z, strength, pal) {
+  if (strength <= FX.lightWant) return;
+  FX.lightWant = strength; FX.lightPos.set(x, y, z);
+  const c = FX_PAL[pal] || FX_PAL[0];
+  FX.lightCol.setRGB(c[1][0] * 0.6 + c[2][0] * 0.4, c[1][1] * 0.6 + c[2][1] * 0.4, c[1][2] * 0.6 + c[2][2] * 0.4);
+}
+
+// heat haze for the grade pass: a few spots on the screen where the air should shimmer this frame
+function fxShimmer(x, y, z, radius, strength) { if (FX.shimmer.length < 15) FX.shimmer.push(x, y, z, radius, strength); }
+
+// drawn between the air pass and the focus pass (70 post), over `target`, which has no depth of its own
+function fxRender(renderer, target, cam) {
+  if (!FX.ready) return;
+  for (const L of [FX.flame, FX.smoke, FX.ember]) fxFlush(L);
+  const size = renderer.getDrawingBufferSize(_fxV2 || (_fxV2 = new T.Vector2()));
+  const fogK = fxFogK();
+  for (const L of [FX.flame, FX.smoke, FX.ember]) {
+    const u = L.mat.uniforms;
+    u.uTime.value = FX.t; u.tDepth.value = POST.depthTex; u.uRes.value.copy(size); u.uNear.value = cam.near; u.uFar.value = cam.far;
+    u.uFogK.value = fogK;
+    if (STORM.wind) u.uWind.value.copy(STORM.wind).multiplyScalar(0.35 * stormAt(cam.position.x, cam.position.z));
+  }
+  const auto = renderer.autoClear; renderer.autoClear = false;
+  renderer.setRenderTarget(target);
+  renderer.render(FX.scene, cam);
+  renderer.autoClear = auto;
+}
+let _fxV2 = null;
+// how quickly the air in front of the camera swallows light: a little everywhere, a lot in the storm
+function fxFogK() {
+  const c = G.camera.position;
+  const s = stormAt(c.x, c.z);
+  return 0.0012 + s * 0.012;
+}
+// 0 outside the storm, 1 in its heart
+function stormAt(x, z) {
+  const d = Math.hypot(x - WORLD.snow.x, z - WORLD.snow.z);
+  return 1 - smooth(WORLD.snow.r * 0.55, WORLD.snow.r * 1.1, d);
+}
+
+// ---------------------------------------------------------------- test fires (90 debug)
+function fxTest(kind, x, y, z, pal, dur) {
+  let acc = 0;
+  const rate = kind === 'camp' ? 70 : kind === 'pillar' ? 150 : kind === 'jet' ? 160 : 170;
+  if (kind === 'show') {
+    // a row of single tongues held still, to judge their shape (90 debug)
+    for (let i = 0; i < 9; i++) {
+      const e = fxSpec(); e.px = x + (i - 4) * 1.1; e.py = y; e.pz = z; e.vy = 0.05; e.life = dur || 3; e.size0 = e.size1 = 0.75;
+      e.heat = 1; e.pal = pal; e.alpha = 0.95; e.buoy = 0; e.turb = 0; e.drag = 0; e.wind = 0; e.seed = (i * 0.137) % 1 + (i >= 6 ? 2 : 0);
+      fxSpawn(FX.flame, e);
+    }
+    return true;
+  }
+  return fxEmitter((dt, age) => {
+    acc += rate * dt;
+    while (acc >= 1) {
+      acc -= 1;
+      if (kind === 'camp') {
+        const a = Math.random() * TAU, r = Math.sqrt(Math.random()) * 0.55;
+        fxFlame(x + Math.cos(a) * r, y + 0.05, z + Math.sin(a) * r, (Math.random() - 0.5) * 0.4, 0.6 + Math.random() * 0.8, (Math.random() - 0.5) * 0.4, 0.42, pal, { life: lerp(0.7, 1.3, Math.random()), buoy: 3.5, drag: 1.2, turb: 0.5 });
+      } else if (kind === 'pillar') {
+        const a = Math.random() * TAU, r = Math.sqrt(Math.random()) * 1.4;
+        fxFlame(x + Math.cos(a) * r, y + Math.random() * 1.5, z + Math.sin(a) * r, Math.cos(a) * 0.5, 8 + Math.random() * 6, Math.sin(a) * 0.5, 1.1, pal, { life: lerp(0.9, 1.6, Math.random()), buoy: 7, drag: 0.6, turb: 1.4, sparks: 0.2 });
+      } else if (kind === 'jet') {
+        const sp = 26 + Math.random() * 6;
+        fxFlame(x, y, z, sp + (Math.random() - 0.5) * 3, (Math.random() - 0.5) * 3 + 1, (Math.random() - 0.5) * 3, 0.55, pal, { life: lerp(0.6, 0.95, Math.random()), drag: 2.2, buoy: 4, turb: 1.0, stretch: 0.4, sparks: 0.15 });
+      } else {
+        // a funnel: three spiral arms, narrow at the snow, wide aloft
+        const arm = Math.floor(Math.random() * 3), a = arm * TAU / 3 + age * 2.6 + (Math.random() - 0.5) * 0.5, r = 1.2 + Math.random() * 0.8;
+        fxFlame(x + Math.cos(a) * r, y + Math.random() * 0.8, z + Math.sin(a) * r, 0, 7 + Math.random() * 5, 0, 0.75, pal, { life: lerp(1.2, 2.0, Math.random()), omega: 3.4, cx: x, cy: y, cz: z, kr: 0.55, buoy: 3, drag: 0.3, turb: 0.5, sparks: 0.18 });
+      }
+    }
+    fxLight(x, y + 2, z, kind === 'camp' ? 1.2 : 5, pal);
+    fxShimmer(x, y + (kind === 'pillar' ? 8 : 2), z, kind === 'pillar' ? 10 : 3, 0.8);
+  }, dur || 30);
+}
+
+// ============================================================================
+// 67 cast — the rest of them, brought up to the princess and the wyrm.
+//
+//   shard swarm    obsidian: volcanic glass, near black, glossy, with the faint
+//                  rainbow sheen obsidian shows where light glances off it
+//   smoke fish     its smoke moves: wisps drift through it, its edges thin to
+//                  nothing, and it leaves a trail of rose smoke behind it
+//   crawlers       chitin: a hard lacquered shell with fine grooves and pits and a
+//                  beetle's oil-film sheen
+//   vipers         wet scales with an iridescent film
+//   spirit foxes   real foxfire: cold green flame burning along each of their three
+//                  tails, and wisps of it trailing from their feet as they run
+// ============================================================================
+
+const CAST = { u: null, spiritsDone: new WeakSet(), tails: new WeakMap(), fishT: 0, done: {} };
+
+function setupCast() {
+  CAST.u = { uTime: { value: 0 }, tNoise: { value: FX.noise } };
+  if (FOE.plates) castChitin(FOE.plates.material);
+}
+
+// ---- obsidian (64 creatures calls this for the swarm's needle)
+function castObsidian(mat) {
+  mat.color.setRGB(0.012, 0.009, 0.02); mat.metalness = 0.0; mat.roughness = 0.06;
+  mat.clearcoat = 1; mat.clearcoatRoughness = 0.03;
+  mat.iridescence = 0.55; mat.iridescenceIOR = 1.5; mat.iridescenceThicknessRange = [260, 680];
+  mat.specularIntensity = 1; mat.envMapIntensity = 1.8;
+  mat.emissive = new T.Color(0.012, 0.004, 0.028);                       // a breath of violet in the glass, to be seen at night
+  mat.needsUpdate = true;
+}
+
+// ---- the smoke fish's smoke (64 creatures calls this for each of its materials)
+function castSmoke(mat) {
+  mat.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, CAST.u);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform float uTime; uniform sampler2D tNoise;');
+    sh.fragmentShader = sh.fragmentShader.replace('#include <alphatest_fragment>', `
+      #ifdef USE_MAP
+      {
+        // wisps drifting through it, and its edges thinning to nothing
+        vec2 q = vMapUv * 1.6;
+        float n = texture2D(tNoise, q + vec2(uTime * 0.04, -uTime * 0.10)).r * 0.6 + texture2D(tNoise, q * 2.3 + vec2(-uTime * 0.07, uTime * 0.05)).b * 0.4;
+        diffuseColor.a *= 0.45 + 1.1 * n;
+        float facing = abs(dot(normalize(vNormal), normalize(vViewPosition)));
+        diffuseColor.a *= mix(0.25, 1.0, smoothstep(0.0, 0.6, facing));
+      }
+      #endif
+      #include <alphatest_fragment>`);
+  };
+  mat.customProgramCacheKey = () => 'cast-smoke-' + mat.name;
+  mat.needsUpdate = true;
+}
+
+// ---- chitin for the crawlers
+function castChitin(mat) {
+  mat.roughness = 0.38; mat.clearcoat = 0.7; mat.clearcoatRoughness = 0.22;
+  mat.iridescence = 0.45; mat.iridescenceIOR = 1.6; mat.iridescenceThicknessRange = [300, 800];
+  mat.specularIntensity = 0.6; mat.envMapIntensity = 0.8;
+  mat.onBeforeCompile = (sh) => {
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vLocal;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvLocal = position;');
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
+      varying vec3 vLocal;
+      float chH(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+      float chN(vec3 x) { vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(mix(chH(i), chH(i + vec3(1, 0, 0)), f.x), mix(chH(i + vec3(0, 1, 0)), chH(i + vec3(1, 1, 0)), f.x), f.y),
+                   mix(mix(chH(i + vec3(0, 0, 1)), chH(i + vec3(1, 0, 1)), f.x), mix(chH(i + vec3(0, 1, 1)), chH(i + vec3(1, 1, 1)), f.x), f.y), f.z); }`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+      {
+        // fine grooves running along the plate, and pits between them
+        vec3 p = vLocal;
+        float g = sin(p.x * 46.0 + chN(p * 9.0) * 2.0);
+        float pit = smoothstep(0.62, 0.8, chN(p * 26.0));
+        vec3 bump = vec3(cos(p.x * 46.0) * 0.10, 0.0, 0.0) + vec3(chN(p * 26.0 + 3.0) - 0.5, 0.0, chN(p * 26.0 + 7.0) - 0.5) * 0.25 * pit;
+        normal = normalize(normal + (viewMatrix * vec4(bump, 0.0)).xyz * 0.6);
+      }`);
+  };
+  mat.customProgramCacheKey = () => 'cast-chitin';
+  mat.needsUpdate = true;
+}
+
+// ---- per frame: the summons
+function updateCast(dt) {
+  if (!CAST.u) return;
+  CAST.u.uTime.value = UP.clock;
+  const sp = G.spirits;
+  if (!sp) return;
+  for (const v of sp.vipers || []) if (v.group && !CAST.spiritsDone.has(v)) { CAST.spiritsDone.add(v); castScales(v.group); }
+  for (const f of sp.foxes || []) {
+    if (!f.group) continue;
+    if (!CAST.spiritsDone.has(f)) { CAST.spiritsDone.add(f); castFoxFur(f.group); }
+    if (f.alive && f.group.visible) castFoxfire(f, dt);
+  }
+}
+function castScales(group) {
+  group.traverse((o) => {
+    if (!o.isMesh || !o.material) return;
+    const m = o.material;
+    m.clearcoat = 0.75; m.clearcoatRoughness = 0.12; m.iridescence = 0.5; m.iridescenceIOR = 1.45; m.iridescenceThicknessRange = [160, 460];
+    m.envMapIntensity = Math.max(m.envMapIntensity || 1, 1.1); m.needsUpdate = true;
+  });
+}
+function castFoxFur(group) {
+  group.traverse((o) => {
+    if (!o.isMesh || !o.material) return;
+    const m = o.material;
+    if (/Fur/i.test(m.name || '')) { m.sheen = 0.8; m.sheenRoughness = 0.5; m.sheenColor = new T.Color(0.4, 1.0, 0.6); m.needsUpdate = true; }
+  });
+}
+// cold green flame along each tail, and from the paws as it runs
+const _cf = { v: null };
+function castFoxfire(fox, dt) {
+  let tails = CAST.tails.get(fox);
+  if (!tails) {
+    tails = { bones: [], paws: [], acc: 0, pacc: 0 };
+    fox.group.traverse((o) => {
+      if (!o.isBone) return;
+      if (/^tail_[abc]_[0-4]$/.test(o.name)) tails.bones.push(o);
+      if (/^(hand|foot)_[LR]$/.test(o.name)) tails.paws.push(o);
+    });
+    CAST.tails.set(fox, tails);
+  }
+  if (!tails.bones.length) return;
+  const v = _cf.v || (_cf.v = new T.Vector3()), R = UP.tier.name === 'low' ? 0.5 : 1;
+  tails.acc += dt * 70 * R;
+  while (tails.acc >= 1) {
+    tails.acc -= 1;
+    const b = tails.bones[Math.floor(Math.random() * tails.bones.length)];
+    b.getWorldPosition(v);
+    const tipK = +b.name.slice(-1) / 4;
+    fxFlame(v.x, v.y, v.z, (Math.random() - 0.5) * 0.3, 0.4 + Math.random() * 0.4, (Math.random() - 0.5) * 0.3, 0.1 + 0.08 * tipK, 5, { life: lerp(0.22, 0.42, Math.random()), buoy: 1.6, turb: 0.4, heat: 0.85, smoke: 0, sparks: 0.06, alpha: 0.8 });
+  }
+  tails.pacc += dt * 16 * R;
+  while (tails.pacc >= 1 && tails.paws.length) {
+    tails.pacc -= 1;
+    tails.paws[Math.floor(Math.random() * tails.paws.length)].getWorldPosition(v);
+    fxFlame(v.x, v.y, v.z, 0, 0.3, 0, 0.09, 5, { life: 0.5, buoy: 1.5, turb: 0.3, heat: 0.7, smoke: 0, sparks: 0, alpha: 0.6, billow: true });
+  }
+}
+
+// ---- the smoke fish's trail of rose smoke
+function castFishTrail(fish, dt) {
+  CAST.fishT -= dt;
+  if (CAST.fishT > 0 || !fish.group.visible) return;
+  CAST.fishT = UP.tier.name === 'low' ? 0.16 : 0.08;
+  const g = fish.group, back = _cf.b || (_cf.b = new T.Vector3());
+  back.set(2.2, 0, 0).applyQuaternion(g.quaternion).multiplyScalar(g.scale.x).add(g.position);      // the model's tail lies along its +X
+  fxPuff(back.x, back.y, back.z, (Math.random() - 0.5) * 0.6, 0.3, (Math.random() - 0.5) * 0.6, 0.9, 8, 3.2, 0.35);
 }
 
 // ============================================================================
@@ -5867,10 +8643,12 @@ function setupPost() {
     uniforms: {
       tColor: { value: rtA.texture }, uTime: { value: 0 }, uRes: { value: new T.Vector2(size.x, size.y) },
       uSpeed: { value: 0 }, uVignette: { value: P.vignette }, uGrain: { value: P.grain }, uSat: { value: P.saturation },
+      uHeat: { value: [new T.Vector4(), new T.Vector4(), new T.Vector4()] }, uAspect: { value: size.x / size.y }, tNoise: { value: FX.noise },
     },
     vertexShader: vs,
     fragmentShader: /* glsl */ `
       uniform sampler2D tColor; uniform float uTime; uniform vec2 uRes; uniform float uSpeed; uniform float uVignette; uniform float uGrain; uniform float uSat;
+      uniform vec4 uHeat[3]; uniform float uAspect; uniform sampler2D tNoise;
       varying vec2 vUv;
       float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
       void main() {
@@ -5880,7 +8658,23 @@ function setupPost() {
         float red = smoothstep(0.62, 0.95, base.r) * (1.0 - smoothstep(0.35, 0.9, base.g));
         float green = smoothstep(0.25, 0.9, base.g) * (1.0 - base.r);
         float heat = clamp(red + green, 0.0, 1.0);
-        vec2 heatOff = vec2(hash(uv * 50.0 + uTime * 1.7) - 0.5, hash(uv.yx * 40.0 - uTime) - 0.5) * heat * 0.02;
+        float stockHeat = heat * 0.6; float fireHeat = 0.0;
+        // and the air over a fire: strongest just above it, rising in waves
+        for (int i = 0; i < 3; i++) {
+          vec4 h = uHeat[i];
+          if (h.w <= 0.0) continue;
+          vec2 d = (uv - h.xy) * vec2(uAspect, 1.0);
+          float up = smoothstep(-h.z * 0.6, h.z * 0.4, d.y);
+          fireHeat += h.w * up * (1.0 - smoothstep(h.z * 0.4, h.z, length(d * vec2(1.0, 0.7))));
+        }
+        fireHeat = clamp(fireHeat, 0.0, 1.0);
+        stockHeat *= 1.0 - fireHeat;
+        heat = clamp(stockHeat + fireHeat, 0.0, 1.0);
+        // the stock spirits' shimmer is a fine jitter; over a fire the air bends in slow irregular swells that rise
+        vec2 heatOff = vec2(hash(uv * 50.0 + uTime * 1.7) - 0.5, hash(uv.yx * 40.0 - uTime) - 0.5) * stockHeat * 0.02;
+        vec4 hz = texture2D(tNoise, uv * vec2(4.0 * uAspect, 3.0) * 0.5 + vec2(0.0, -uTime * 0.22));
+        vec4 hz2 = texture2D(tNoise, uv * vec2(9.0 * uAspect, 6.0) * 0.5 + vec2(0.31, -uTime * 0.45));
+        heatOff += ((hz.rg - 0.5) * 0.7 + (hz2.gb - 0.5) * 0.3) * fireHeat * 0.0065;
         vec3 col;
         col.r = texture2D(tColor, uv + heatOff + vec2(0.0022, 0.0) * heat).r;
         col.g = texture2D(tColor, uv + heatOff).g;
@@ -5926,7 +8720,7 @@ function setupPost() {
       if (bloomScale !== undefined) POST.bloomScale = bloomScale;
       POST.pixelRatio = pixelRatio;
       const W = Math.max(1, Math.floor(w * pixelRatio)), H = Math.max(1, Math.floor(h * pixelRatio));
-      sceneRT.setSize(W, H); rtA.setSize(W, H); if (rtB) rtB.setSize(W, H);
+      sceneRT.setSize(W, H); rtA.setSize(W, H); if (rtB) rtB.setSize(W, H); if (POST.grade) POST.grade.uniforms.uAspect.value = W / H;
       if (POST.bloom) POST.bloom.setSize(Math.max(64, Math.floor(W * POST.bloomScale)), Math.max(64, Math.floor(H * POST.bloomScale)));
       grade.uniforms.uRes.value.set(W, H);
       if (focus) { focus.uniforms.uPx.value.set(1 / W, 1 / H); focus.uniforms.uMaxPx.value = Math.max(2, H * P.dofMaxPx); }
@@ -5944,7 +8738,8 @@ function postRender(dt) {
   const g = G, renderer = g.renderer, cam = g.camera, f = g.flight, P = POST.P;
   // ---- focus on her
   const perched = f.mode === 'perched', summon = g.chase ? g.chase.blend || 0 : 0;
-  POST.focusDist = damp(POST.focusDist, Math.max(0.6, cam.position.distanceTo(f.position)), 8, dt || 0.016);
+  const cine = CAM.cine && CAM.cine.blend > 0.05 ? CAM.cine : null;
+  POST.focusDist = damp(POST.focusDist, Math.max(0.6, cine ? cam.position.distanceTo(cine.look) : cam.position.distanceTo(f.position)), 8, dt || 0.016);
   const wantDof = POST.focus && POST.dofUser > 0 && !g.photo ? (perched ? P.dofPerch : P.dofFly) * (1 - 0.6 * summon) : 0;
   POST.dofAmount = damp(POST.dofAmount, wantDof, 3, dt || 0.016);
   POST.speedBlur = damp(POST.speedBlur, POST.govNoBlur ? 0 : 0.02 * smooth(20, 30, f.speed) + 0.006 * BIRD.tuck, 4, dt || 0.016);
@@ -5965,6 +8760,9 @@ function postRender(dt) {
   const quad = POST.quad;
   quad.material = POST.air; renderer.setRenderTarget(POST.rtA); quad.render(renderer);
   let cur = POST.rtA;
+  // ---- fire, smoke and sparks: after the air, so they are dimmed by their own distance and not the hill behind them
+  if (FX.ready) { try { fxRender(renderer, POST.rtA, cam); } catch (e) { if (!FX.err) { FX.err = true; warn('fx', e); } } }
+  postShimmer(cam);
   // ---- focus
   if (POST.focus && POST.dofAmount > 0.01) {
     quad.material = POST.focus; renderer.setRenderTarget(POST.rtB); quad.render(renderer);
@@ -5985,6 +8783,24 @@ function postFallback() {
   POST.ready = false;
   G.scene.traverse((o) => { if (o.material) { const ms = Array.isArray(o.material) ? o.material : [o.material]; for (const m of ms) m.needsUpdate = true; } });
   try { G.post.setSize(window.innerWidth, window.innerHeight, G.renderer.getPixelRatio()); } catch (e) { /* stock setSize signature */ }
+}
+
+// the fires' heat haze, as up to three spots on the screen (66 fire asks for them each frame)
+const _psV = { v: null };
+function postShimmer(cam) {
+  if (!POST.grade) return;
+  const H = POST.grade.uniforms.uHeat.value, S = FX.shimmer || [];
+  const v = _psV.v || (_psV.v = new T.Vector3());
+  for (let i = 0; i < 3; i++) {
+    H[i].set(0, 0, 0, 0);
+    if (i * 5 + 4 >= S.length) continue;
+    v.set(S[i * 5], S[i * 5 + 1], S[i * 5 + 2]).applyMatrix4(cam.matrixWorldInverse);
+    if (v.z > -0.5) continue;
+    const dist = -v.z, rad = S[i * 5 + 3] / (dist * Math.tan(cam.fov * Math.PI / 360)) * 0.5;
+    v.set(S[i * 5], S[i * 5 + 1], S[i * 5 + 2]).project(cam);
+    H[i].set(v.x * 0.5 + 0.5, v.y * 0.5 + 0.5, Math.min(0.6, rad), S[i * 5 + 4]);
+  }
+  if (FX.shimmer) FX.shimmer.length = 0;
 }
 
 // ============================================================================
@@ -6061,8 +8877,23 @@ function setupDebug() {
   const g = G;
   const api = {
     version: UP.version,
-    params: { BIRD, BP, FLAP, FLY, FP, CAM, AP, AUD, SKY, LAND, LP, POST, GOV, UP, FOE, AIM, SUM, DRG, STORM, CRE },
-    game: g, worldCheck, landHeight, snowAt, world: WORLD,
+    params: { BIRD, BP, FLAP, FLY, FP, CAM, AP, AUD, SKY, LAND, LP, POST, GOV, UP, FOE, AIM, SUM, DRG, STORM, CRE, FX, YK, YKF },
+    fire(kind, x, y, z, pal, dur) { return !!fxTest(kind, x, y, z, pal, dur); },
+    ykPose(name, which) { ykSetPose(name, which); },
+    // the snow princess: 'wake', 'phase 3', a move by name, 'prism', 'fall', 'calm'
+    yuki(cmd) {
+      const [a, b] = String(cmd).split(' ');
+      if (a === 'wake') { YKF.sleep = 0; ykWake(); return YKF.state; }
+      if (a === 'phase') { ykPhase(+b || 1); return YKF.state; }
+      if (a === 'prism') { YKF.phase = 5; ykPrismStart(); return YKF.state; }
+      if (a === 'fall') { ykFallStart(); return YKF.state; }
+      if (a === 'calm') { ykCalm(); return YKF.state; }
+      if (YK_MOVES[a]) { if (YKF.state !== 'fight') { YKF.state = 'fight'; if (!YKF.phase) YKF.phase = 1; YKF.corrupt = 0.85; YKF.eyeBlack = 1; } YKF.move = ykMove(a); YKF.last = a; YKF.stats.moves[a] = (YKF.stats.moves[a] || 0) + 1; return a; }
+      return null;
+    },
+    yukiHit() { YKF.invuln = 0; return yukiHit(YKF.proxy, 'test'); },
+    yukiInfo() { return { state: YKF.state, t: +YKF.t.toFixed(2), phase: YKF.phase, hits: YKF.hits, move: YKF.move && YKF.move.name, extra: YKF.extra && YKF.extra.name, corrupt: +YKF.corrupt.toFixed(2), eye: +YKF.eyeBlack.toFixed(2), lift: +YKF.lift.toFixed(2), melt: +YKF.melt.toFixed(1), stats: YKF.stats, fx: FX.spawned, light: FX.light ? +FX.light.intensity.toFixed(2) : null, ms: +(YKF.cost || 0).toFixed(3), flames: FX.flame ? FX.flame.n : 0 }; },
+    game: g, worldCheck, landHeight, snowAt, world: WORLD, T,
     // put the camera anywhere (null to give it back)
     photo(pos, look) { g.photo = pos ? { pos: new T.Vector3(pos[0], pos[1], pos[2]), look: new T.Vector3(look[0], look[1], look[2]) } : null; },
     foes() { return FOE.list.map((f) => ({ id: f.id, alive: f.alive, mode: f.mode, x: +f.x.toFixed(2), y: +f.y.toFixed(2), z: +f.z.toFixed(2), yaw: +f.yaw.toFixed(2), speed: +f.speed.toFixed(2), scale: +f.scale.toFixed(2) })); },
@@ -6138,6 +8969,8 @@ function setupDebug() {
       for (const e of spec.locks || []) playLock(kit, e.at);
       for (const e of spec.casts || []) playStockCast(kit, e.at, e.kind);
       for (const e of spec.glass || []) playGlass(kit, e.at, e.g, e.s, e);
+      for (const e of spec.fire || []) playFire(kit, e.at, e.f, e.s, e);
+      for (const e of spec.ink || []) playInk(kit, e.at, e.k, e.s);
       if (spec.wind && spec.wind.length) { buildWind(kit); for (const w of spec.wind) { setWind(kit, w.at, w.v, w.at, w.low); setStorm(kit, w.at, w.storm || 0, w.gust === undefined ? 0.5 : w.gust, w.at); } }
       Object.assign(AP, keep);
       const buf = await ctx.startRendering();
