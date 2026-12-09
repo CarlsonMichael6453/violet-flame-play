@@ -57,7 +57,7 @@ let G = null;     // the game object
 let CTX = null;   // everything the bundle handed over
 
 const UP = {
-  version: '2026-12-08.4',
+  version: '2026-12-08.5',
   active: false,
   tier: null,
   errors: [],
@@ -343,7 +343,7 @@ function fallbackGraphics() {
 // ============================================================================
 
 const BIRD = {
-  scale: 1.3,            // "a bit bigger": 1.3 × a real raven → ~1.6 m wingspan
+  scale: 1.95,           // 1.5x the 1.3 build of 2026-12-08 (Michael's ask): ~2.4 m wingspan, a big heavy bird
   headScale: 1.05,       // slightly heavier head and beak
   perchRest: 0.13,       // stock height of her origin above the stone (at scale 1)
   bones: {},
@@ -366,10 +366,10 @@ const BIRD = {
 const FLAP = { dur: 0.5417, downStart: 0.154, downEnd: 0.615, n: 64, power: null, lift: null, meanPower: 0.3, tipTop: 0.32, tipBottom: -0.17 };
 
 const BP = {
-  flapHzCruise: 1.62,     // wingbeats per second while flapping level (stock was ~2.4)
-  flapHzHard: 2.0,        // … while climbing hard or accelerating from slow
-  downWarp: 1.24,         // the power stroke plays faster than the recovery stroke
-  strokeBoost: 0.17,      // extra shoulder travel while flapping (deeper strokes)
+  flapHzCruise: 1.38,     // wingbeats per second while flapping level (stock was ~2.4)
+  flapHzHard: 1.72,        // … while climbing hard or accelerating from slow
+  downWarp: 1.32,         // the power stroke plays faster than the recovery stroke
+  strokeBoost: 0.26,      // extra shoulder travel while flapping (deeper strokes)
   tuckMax: 0.6,           // how far the wings fold toward the perched pose in a stoop
   headRollComp: 0.72,     // how much of body roll the head cancels (birds hold their heads level)
   headPitchComp: 0.34,
@@ -536,7 +536,7 @@ function tunePlumage(raven) {
         sh.uniforms.uShionFill = BIRD.fillU;
         // Feather gloss: the model's roughness map is smooth enough that a wing seen along the
         // moon's reflection flashes pure white. Real vanes scatter more than that; floor it.
-        if (/Feather/i.test(name)) sh.fragmentShader = sh.fragmentShader.replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = max(roughnessFactor, 0.56);');
+        if (/Feather/i.test(name)) sh.fragmentShader = sh.fragmentShader.replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = max(roughnessFactor, 0.46);');
         sh.fragmentShader = sh.fragmentShader
           .replace('#include <common>', '#include <common>\nuniform vec3 uShionFill;')
           .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
@@ -549,10 +549,10 @@ function tunePlumage(raven) {
       // not-a-number. The effect is invisible on a beak this size, so switch it off.
       if (m.anisotropy) m.anisotropy = 0;
       if (/Feather/i.test(name) && m.isMeshPhysicalMaterial) {
-        m.iridescence = 0.28;
+        m.iridescence = 0.36;
         m.iridescenceIOR = 1.36;
         m.iridescenceThicknessRange = [250, 430];     // nm → blue-violet highlights
-        m.sheen = 0.22;
+        m.sheen = 0.3;
         m.sheenColor.setRGB(0.05, 0.05, 0.14);
         m.sheenRoughness = 0.45;
         m.specularIntensity = 0.2;                    // gloss, but a moonlit wing should not flash white
@@ -859,8 +859,8 @@ const FP = {
   spoolFlap: 2.1, spoolGlide: 1.6, spoolTucked: 1.1,   // stock approach rates toward the target speed
   quadDrag: 0.05, quadFrom: 26,
   maxDive: -0.85,         // stock floor was −0.72; a real stoop is steeper
-  liftPulse: 0.34,        // m/s swing in climb rate across a wingbeat
-  thrustPulse: 1.0,       // m/s² swing in acceleration across a wingbeat
+  liftPulse: 0.44,        // m/s swing in climb rate across a wingbeat
+  thrustPulse: 1.2,       // m/s² swing in acceleration across a wingbeat
   stallSpeed: 6.5,
   ceiling: 150,
   takeoffTimeScale: 0.92, // launch a touch slower: more mass
@@ -1149,7 +1149,7 @@ function setupControls() {
 const CAM = {
   fovBase: 50, fov: 50, kick: 0, kickOut: 0, shake: 0,
   P: {
-    dist: 3.15, distPerSpeed: 0.03, height: 1.02,
+    dist: 3.75, distPerSpeed: 0.03, height: 1.2,
     lead: 0.68,              // share of the follow lag that is compensated
     lookAhead: 1.9,
     perch: { fwd: 1.6, side: -0.52, up: 0.07, lookUp: 0.17 },   // side < 0: on her right, where the stock camera sat
@@ -3830,7 +3830,7 @@ const SKY = {
   moonAzimuth: -2.714, moonElevation: 0.36,   // set for the opening shot: over her shoulder on the first stone
   cloudCover: 0.47,
   noise: null, mesh: null, mat: null, uniforms: null,
-  exposure: 1.25, moonIntensity: 3.5,
+  exposure: 1.3, moonIntensity: 3.5,
 };
 
 // Everything that reads the sky shares these uniforms.
@@ -5650,10 +5650,10 @@ async function loadInk() {
     c.loading = true; c.next = to;
     loadGLB('./models/shapeshifter/transitions/' + c.form + '_to_' + to + '.glb').then((g) => {
       show(g.scene, null);
-      c.mixer = new T.AnimationMixer(g.scene); c.mixer.timeScale = 0.75;      // a little slower, to give the brush its time
+      c.mixer = new T.AnimationMixer(g.scene); c.mixer.timeScale = 0.6;      // a little slower, to give the brush its time
       let longest = 0;
       for (const clip of g.animations) { const a = c.mixer.clipAction(clip); a.setLoop(2200 /* once */, 1); a.clampWhenFinished = true; a.play(); longest = Math.max(longest, clip.duration); }
-      c.playing = longest / 0.75; c.rising = g.scene.children.find((r) => r.name.toLowerCase() === 'ink' + to) || null;
+      c.playing = longest / 0.6; c.rising = g.scene.children.find((r) => r.name.toLowerCase() === 'ink' + to) || null;
       try { inkChangeStart(c, c.playing); } catch (e) { warn('ink change', e); }
       c.loading = false;
     }).catch((e) => {
@@ -5668,7 +5668,7 @@ async function loadInk() {
     inkUpdate(dt);
     const f = G.flight, d = Math.hypot(f.position.x - P.x, f.position.z - P.z);
     if (c.playing > 0) {
-      c.mixer.update(dt); c.playing -= dt;
+      c.mdt = c.mdt == null ? dt : c.mdt + (dt - c.mdt) * 0.3; c.mixer.update(c.mdt); c.playing -= dt;
       if (c.playing <= 0) {                                                    // the change is done: only the new form is left standing
         c.form = c.next; c.changes++;
         if (c.rising) for (const root of c.body.children.slice()) if (root !== c.rising) freeObject(root);
@@ -5723,7 +5723,7 @@ const INK = { drops: null, n: 0, d: [], ribbons: [], enso: null, active: null, m
 function inkSetup(group) {
   const tier = UP.tier.name, n = INK.P.drops[tier];
   // the ink: lacquer black, glossy, an oily violet-green film where the light glances
-  INK.mat = new T.MeshPhysicalMaterial({ color: 0x050409, roughness: 0.14, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.05, iridescence: 0.75, iridescenceIOR: 1.45, iridescenceThicknessRange: [180, 520], envMapIntensity: 1.3 });
+  INK.mat = new T.MeshPhysicalMaterial({ color: 0x050409, roughness: 0.09, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.03, iridescence: 0.75, iridescenceIOR: 1.45, iridescenceThicknessRange: [180, 520], envMapIntensity: 1.3 });
   const geo = new T.SphereGeometry(1, 10, 8);
   const drops = new T.InstancedMesh(geo, INK.mat, n);
   drops.frustumCulled = false; drops.count = 0; drops.castShadow = false;
@@ -5846,7 +5846,7 @@ function inkUpdate(dt) {
       // drawn home: along the ground, then up into the new form
       d.t += dt;
       _ink.v.subVectors(d.home, d.p); const dist = _ink.v.length();
-      const sp = 3 + 9 * Math.min(1, d.t * 1.5);
+      const sp = 2.2 + 6.5 * Math.min(1, d.t * 1.5);
       if (dist < 0.15 || u > 1.05) { d.mode = 0; continue; }
       d.p.addScaledVector(_ink.v, Math.min(1, sp * dt / dist));
       d.flat = Math.max(0, d.flat - dt * 4);
@@ -5901,8 +5901,8 @@ function inkTune(scene) {
     if (!o.isMesh || !o.material) return;
     const m = o.material;
     if (/^Ink/.test(m.name || '')) {
-      m.color.setRGB(0.012, 0.010, 0.020); m.roughness = /Matte/.test(m.name) ? 0.32 : 0.12;
-      m.clearcoat = 1; m.clearcoatRoughness = 0.06; m.sheen = 0.04;
+      m.color.setRGB(0.012, 0.010, 0.020); m.roughness = /Matte/.test(m.name) ? 0.32 : 0.07;
+      m.clearcoat = 1; m.clearcoatRoughness = 0.04; m.sheen = 0.04;
       m.iridescence = 0.7; m.iridescenceIOR = 1.45; m.iridescenceThicknessRange = [180, 520];
       m.envMapIntensity = 1.25; m.needsUpdate = true;
     } else if (/Eye/.test(m.name || '')) { m.emissiveIntensity = 1.6; m.needsUpdate = true; }
@@ -7855,8 +7855,8 @@ const FX = {
   ready: false, scene: null, flame: null, smoke: null, ember: null, light: null, t: 0, noise: null,
   lightWant: 0, lightPos: null, lightCol: null, lightPal: 0, shimmer: [], spawned: 0, emitters: [],
   P: {
-    flame: { low: 900, medium: 1700, high: 2600 },
-    smoke: { low: 260, medium: 520, high: 820 },
+    flame: { low: 1100, medium: 2200, high: 3400 },
+    smoke: { low: 320, medium: 640, high: 1000 },
     ember: { low: 300, medium: 600, high: 1000 },
   },
 };
@@ -8012,7 +8012,7 @@ const FX_FRAG = /* glsl */ `
     #if defined(FX_FLAME)
       float seed = fract(vSeed);
       float t = uTime * (0.75 + 0.5 * seed) + seed * 17.0;
-      float life = smoothstep(0.0, 0.08, vAge) * (1.0 - smoothstep(0.55, 1.0, vAge));
+      float life = smoothstep(0.0, 0.08, vAge) * (1.0 - smoothstep(0.45, 1.0, vAge));
       float body, dens, h2;
       if (vSeed >= 2.0) {
         // A billow of flame: a ball of burning gas rolling over itself, torn at its edge, its gaps dark
@@ -8022,7 +8022,7 @@ const FX_FRAG = /* glsl */ `
         vec4 b3 = textureLod(tNoise, vUv * 2.4 + vec2(-seed * 2.3, -t * 0.8), 0.0);
         float n = b1.r * 0.55 + b2.g * 0.3 + b3.b * 0.15;
         body = 1.0 - length(q) * 2.25 + (n - 0.5) * 1.25 + (b2.r - 0.5) * 0.35;
-        dens = smoothstep(0.0, 0.42, body) * life * 1.35;
+        dens = smoothstep(-0.15, 0.58, body) * life * 1.35;
         if (dens < 0.004) discard;
         h2 = clamp(vHeat * (1.0 - 0.75 * vAge) * (0.35 + 0.85 * smoothstep(0.05, 0.85, body)), 0.0, 1.0);
       } else {
@@ -8038,11 +8038,11 @@ const FX_FRAG = /* glsl */ `
         float tear = (n2.g - 0.5) * 1.1 + (n3.r - 0.5) * 0.5 + (n1.g - 0.5) * 0.6 * h;
         body += tear * (0.25 + 1.4 * h * h);
         body *= smoothstep(-0.02, 0.16, h);
-        dens = smoothstep(0.0, 0.40, body) * life;
+        dens = smoothstep(-0.18, 0.55, body) * life;
         if (dens < 0.004) discard;
         h2 = clamp(vHeat * (1.0 - 0.7 * vAge) * (0.45 + 0.75 * smoothstep(0.05, 0.75, body)), 0.0, 1.0);
       }
-      vec3 col = palette(h2) * dens * vAlpha * 0.42;
+      vec3 col = palette(h2) * dens * vAlpha * 0.48;
       gl_FragColor = vec4(col * soft * fog, 1.0);
     #elif defined(FX_EMBER)
       float r = length(q * vec2(2.2, 1.0)) * 2.0;
@@ -8084,7 +8084,7 @@ function fxLayer(name, n, kind) {
   const uniforms = {
     uTime: { value: 0 }, uWind: { value: new T.Vector3() }, tNoise: { value: FX.noise },
     tDepth: { value: null }, uRes: { value: new T.Vector2(1, 1) }, uNear: { value: 0.1 }, uFar: { value: 1000 },
-    uFogK: { value: 0.002 }, uSoft: { value: kind === 'smoke' ? 1.4 : 0.6 },
+    uFogK: { value: 0.002 }, uSoft: { value: kind === 'smoke' ? 1.4 : 1.1 },
     uTip: { value: FX_PAL.map((p) => new T.Vector3(...p[0])) }, uBody: { value: FX_PAL.map((p) => new T.Vector3(...p[1])) },
     uCore: { value: FX_PAL.map((p) => new T.Vector3(...p[2])) }, uBright: { value: FX_PAL.map((p) => p[3]) },
   };
@@ -8154,7 +8154,7 @@ function fxFlame(x, y, z, vx, vy, vz, size, pal, o) {
   const s = fxSpec();
   s.px = x + (Math.random() - 0.5) * size * 0.4; s.py = y + (Math.random() - 0.5) * size * 0.3; s.pz = z + (Math.random() - 0.5) * size * 0.4;
   s.vx = vx; s.vy = vy; s.vz = vz;
-  s.life = (o && o.life) || lerp(0.55, 1.0, Math.random());
+  s.life = (o && o.life) || lerp(0.7, 1.25, Math.random());
   s.size0 = size * lerp(0.45, 0.75, Math.random()); s.size1 = size * lerp(1.0, 1.5, Math.random());
   s.heat = (o && o.heat != null ? o.heat : 1) * lerp(0.85, 1.0, Math.random());
   if (o && o.billow) s.seed += 2;
