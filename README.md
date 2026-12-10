@@ -18,6 +18,12 @@ This repo holds the built game only; the source project is not here.
 - `models/dragon.glb` — the dragon sculpture the add-on animates.
 - `models/yuki-onna.glb`, `models/pink-smoke-fish.glb`, `models/shard-swarm.glb`,
   `models/shard-single.glb`, `models/shapeshifter/` — the bundle creatures above.
+- `planet/` — **the round planet**, a separate game built from its own source project
+  (not in this repo): `planet/index.html`, `planet/assets/index-*.js` (three.js and the
+  game, minified), `planet/models/`, `planet/hdri/`. Play:
+  https://carlsonmichael6453.github.io/violet-flame-play/planet/
+- `docs/planet-liquid-simulation.md` — how to make the planet's ink shapeshifter a real
+  liquid simulation.
 
 ### The wider moor (December 2026, second update)
 
@@ -205,3 +211,17 @@ and in the `__vfBoot` line of the current bundle.
 - `?upgrade=off` — run the stock game, for comparison.
 - `?gov=off` — keep every visual extra on even if the frame rate is low.
 - `?quality=low|medium|high`, `?model=lod1|photoreal`, `?touch=1` — stock switches, unchanged.
+
+### The round planet: dream world and living ink (December 2026)
+
+- **A bigger dream world.** The planet is three times wider (15 km radius) and built
+  as a realm made from dreams: streamed terrain, dream scatter, landmarks with
+  beacons, rivers of light with wind streams and floating perch stones to hop
+  between, and things to find. The zone markers stay.
+- **The Ink Shapeshifter is living ink** on High and Medium quality: one liquid
+  surface that flows from any form into any other (horse, bird, whale, cat), with
+  drips, a boiling mound and eyes fading through the ink. Low quality uses the melt
+  clips, smoothed and preloaded. The forms are baked as distance fields in
+  `planet/models/shapeshifter/ink/ink-sdf.bin.gz`.
+- **Next:** a real liquid simulation — see `docs/planet-liquid-simulation.md`.
+
