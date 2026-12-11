@@ -22,6 +22,9 @@ This repo holds the built game only; the source project is not here.
   (not in this repo): `planet/index.html`, `planet/assets/index-*.js` (three.js and the
   game, minified), `planet/models/`, `planet/hdri/`. Play:
   https://carlsonmichael6453.github.io/violet-flame-play/planet/
+- `planet/lab/liquid.html` — the WebGPU liquid-ink test page (real liquid ink: thousands
+  of particles rising into the planet's forms; frame rate and a 10-minute soak test). Open:
+  https://carlsonmichael6453.github.io/violet-flame-play/planet/lab/liquid.html
 - `docs/planet-liquid-simulation.md` — how to make the planet's ink shapeshifter a real
   liquid simulation.
 
@@ -224,4 +227,26 @@ and in the `__vfBoot` line of the current bundle.
   clips, smoothed and preloaded. The forms are baked as distance fields in
   `planet/models/shapeshifter/ink/ink-sdf.bin.gz`.
 - **Next:** a real liquid simulation — see `docs/planet-liquid-simulation.md`.
+
+### The round planet: pool ripples and the liquid lab (December 2026)
+
+- **Real ripples in the Ink Pool** (High/Medium quality): a wave simulation under the
+  pool. Drips, the melting and rising ink, a ring when a form lands and Shion flying
+  low all make ripples; the ink now mirrors a horizon band and stars so they read at
+  night.
+- **The liquid lab** (`planet/lab/liquid.html`): real MLS-MPM liquid ink on WebGPU,
+  outside the game — the first prototype from the guide. Needs a WebGPU browser
+  (Chrome/Edge 113+, Chrome on Android 12+, Safari 26). Run its soak test on a phone.
+
+### The round planet: game controllers (December 2026)
+
+- **Controllers work in the planet game**: Xbox, PlayStation, Switch Pro and most
+  Bluetooth pads, on a computer, Android or iPhone/iPad. Press any button on the open
+  page; the game says CONTROLLER CONNECTED.
+- Left stick / D-pad pitch and turn · A (✕) take off and flap · RT (R2) boost ·
+  LT (L2) dive, analog · X (□) brake · LB/RB (L1/R1) or right stick roll ·
+  B (○) land, or hop on a stone · Y (△) vipers · View zone labels · Menu shows the
+  controls panel. Pitch follows the INVERT Y setting (On: pull back to climb).
+- On a phone the touch buttons step aside while the controller is in use and come back
+  when the screen is touched. Blows from creatures rumble the pad in Chrome and Edge.
 
