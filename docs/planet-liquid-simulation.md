@@ -1,9 +1,11 @@
 # A real liquid simulation for the Ink Shapeshifter
 
-> Paths in this guide (`src/…`, `public/…`, `test/…`, `docs/…`) refer to the
-> planet's **source project** (`violet-flame-planet`), which is not in this repo.
-> The built planet game is in `planet/` here; play it at
-> https://carlsonmichael6453.github.io/violet-flame-play/planet/
+> Paths in this guide (`src/…`, `public/…`, `test/…`, `docs/…`, `lab/…`) refer to
+> the planet's **source project** (`violet-flame-planet`), which is not in this
+> repo. The built planet game is in `planet/` here; play it at
+> https://carlsonmichael6453.github.io/violet-flame-play/planet/ — the liquid test
+> page (`lab/liquid.html` in the source) is live at
+> https://carlsonmichael6453.github.io/violet-flame-play/planet/lab/liquid.html
 
 How to turn the shapeshifter at the Ink Pool from the current **living ink**
 (a shape morph) into **real liquid**: ink with weight and momentum that
@@ -158,7 +160,10 @@ negative inside. Upload the five grids as 3D textures the compute pass can
 sample (8-bit, filterable), and get the direction `n(x)` from central
 differences.
 
-Apply the force **on grid nodes that have mass**, in step 4:
+Apply it **to the creature's own particles** (the first *n* of them, enough
+to fill the form), in the grid→particle step — not on grid nodes, which
+would drag the whole pool in (the lab learned this the hard way). The baked
+distances stop at ±0.6 m, so extend them first with a distance transform:
 
 ```
 d  = sdf_target(x)                 // metres, + outside
@@ -288,19 +293,49 @@ splashes look too soft.
 
 Each phase ends with a check before the next starts.
 
-**Phase 0 — real ripples in the pool (WebGL2, can ship now).** A 128×128
-height-field wave simulation under the pool (two textures, one shader pass
-per frame). Drips landing, the creature's feet and Shion skimming the
-surface disturb it; its normals feed the pool's shading. Real physics at
-almost no cost, on every device.
-*Check:* stable for 10 minutes, under 0.3 ms per frame.
+**Phase 0 — real ripples in the pool. ✓ Built (December 2026),**
+`src/creatures/ripples.ts`. A 128×128 height field over 12 m, stepped on
+the CPU at 60 Hz and handed to the living ink as a half-float texture that
+lifts the ink near the ground. Drips landing, ink pouring in as a form
+melts, the mound boiling, a ring when a form lands, a few ambient drops and
+Shion flying low all disturb it. What it took:
+- A single push in a plain wave equation only spreads as a soft dip. Drops
+  now *ring* for ~0.6 s (three cycles under a smooth window: no net push),
+  and a small restoring term turns long waves into trains of rings.
+- On black ink at night, small ripples are nearly invisible. The ink now
+  mirrors a bright horizon band and stars, and ripple crests catch a little
+  of the horizon glow, so they read.
+- An absorbing edge stops waves bouncing off the field's border; the
+  simulation idles (no stepping, no upload) once the pool is calm.
+*Check passed:* 10 simulated minutes of drops, changes and wakes stay
+bounded (max 3.4 cm), ~0.12 ms a step + 0.03 ms upload on a desktop CPU.
+On Low quality (melt clips) there are no ripples.
 
-**Phase 1 — standalone WebGPU prototype (outside the game).** Start from
-three's MLS-MPM example. 16k particles in a box; add the ground and one
-form's distance field from `ink-sdf.bin.gz`; reach a stable hold and a clean
-collapse.
-*Check:* frame time on your phone at 8k / 16k / 32k particles; no NaNs or
-explosions over 10 minutes.
+**Phase 1 — standalone WebGPU prototype. ✓ Built (December 2026),**
+`lab/liquid.html` (raw WebGPU and WGSL, no libraries; it loads
+`ink-sdf.bin.gz` from beside it, `../models/…` or `../public/models/…`).
+MLS-MPM ink in a 22 × 9.6 × 22 m box; 4k–64k particles (more particles =
+finer ink: 21 cm at 4k, 13.5 cm at 16k, 8.5 cm at 64k); all five forms;
+melt → gather → rise → hold; a "Fly through" that splashes it; FPS, CPU and
+GPU time (where the browser has timestamp queries), max speed,
+non-finite-particle resets, and a 10-minute soak test. What it taught:
+- **The baked distances stop at ±0.6 m** — enough to draw with, but beyond
+  that the pull has no direction. The lab extends them on load with an
+  exact Euclidean distance transform (under 0.1 s a form).
+- **Steer only the creature's particles, per particle** (in grid→particle),
+  not on grid nodes: otherwise all the ink is pulled into the form and the
+  surplus circulates as a fountain.
+- **The reservoir works:** spare particles sink away once they are down in
+  the pool and come back up when a bigger form needs them — gradually, and
+  light at first (mass grows with size); all at once crowds the pool and
+  explodes.
+- **A held form carries ~85% of its own weight**, or thin legs can't hold a
+  body up; it is still liquid (it sags, wobbles, splashes).
+- **The whale is a 20–25 cm skin.** The ink totals ~40 m³ so that skin fits.
+- Stable in every headless run (software GPU, so no speed numbers): no
+  resets; 2–4 m/s when holding, up to ~20 m/s when something flies through.
+*Check (yours):* open it on your phone, run the soak test at 8k, 16k and
+32k, and note the frame rate and resets.
 
 **Phase 2 — control and choreography.** Control forces, all 20 changes,
 the reservoir, hollow whale, freeze/wake.

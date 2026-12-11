@@ -30,6 +30,8 @@
     -webkit-tap-highlight-color: transparent; touch-action: none;
   }
   #touch-ui.on { display: block; }
+  /* A controller in hand: the touch buttons step aside until the screen is touched. */
+  #touch-ui.on.pad { display: none; }
   #stick {
     position: absolute; left: calc(18px + env(safe-area-inset-left)); bottom: calc(20px + env(safe-area-inset-bottom));
     width: 128px; height: 128px; border-radius: 50%; pointer-events: auto;
@@ -127,8 +129,14 @@
     #hud-controls { display: none; }
     #hud-top { min-width: 0; }
   }
+  /* Controller: Menu/Start shows or hides the panel; its lines swap in while it's in use. */
+  #hud-controls.force-show { display: block !important; max-height: calc(100vh - 28px); overflow-y: auto; }
+  #hud-controls.force-hide { display: none !important; }
+  #hud-controls .pad-only { display: none; }
+  body.pad-on #hud-controls .pad-only { display: block; }
+  body.pad-on #hud-controls .kb-only { display: none; }
 </style>
-<script type="module" crossorigin src="./assets/index-bHWf28eD.js"></script>
+<script type="module" crossorigin src="./assets/index-jn5x9GSF.js"></script>
 </head>
 <body>
 <div id="app"></div>
@@ -160,19 +168,23 @@
     </select>
   </label>
   <label>ZONE LABELS <button id="btn-labels" type="button">On</button></label>
-  <label>INVERT MOUSE Y <button id="btn-invert" type="button">On</button></label>
+  <label>INVERT Y · MOUSE &amp; PAD <button id="btn-invert" type="button">On</button></label>
 </div>
 
 <div class="panel" id="hud-controls">
   <div class="title">CONTROLS</div>
+  <div class="kb-only">
   <div><b>Click</b> the sky to capture the mouse · <b>Space</b> take off / flap</div>
   <div><b>Mouse / W A S D / arrows</b> pitch &amp; turn · <b>Z / X</b> or <b>E</b> roll</div>
   <div><b>Q</b> cast vipers — they hunt the princess and the wyrm</div>
   <div><b>Shift</b> boost · <b>B</b> brake · <b>C</b> land on a stone (slow, close)</div>
   <div><b>F</b> on a stone: hop to the stone you face · <b>A / D</b> turn</div>
+  <div><b>T</b> zone labels · Controllers work too — press any button.</div>
+  </div>
+  <div class="pad-only" id="pad-lines"></div>
   <div>Ride the <b>wind streams</b> (sparks above the rivers of light) · dive for speed</div>
-  <div><b>T</b> zone labels · Full rotation: loops &amp; inverted flight.</div>
-  <div>On a phone: stick to steer, buttons to flap, dive, land/hop and cast.</div>
+  <div>Full rotation: loops &amp; inverted flight.</div>
+  <div class="kb-only">On a phone: stick to steer, buttons to flap, dive, land/hop and cast.</div>
   <div>There is no auto-level — the gold chevron points to the sky.</div>
   <div>Dive through the <b>lake (Zone 3)</b> to enter the reflection world.</div>
 </div>

@@ -1,0 +1,1061 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Ink liquid lab · Violet Flame</title>
+<meta name="claude:search" content="A WebGPU test page for real liquid ink: thousands of particles simulated with MLS-MPM rise out of a pool into a horse, bird, whale, cat or puddle, collapse back, and splash when something flies through. Shows frame rate, GPU time and a 10-minute stability soak test. A fluid simulation sandbox for the Violet Flame ink shapeshifter.">
+<style>
+  html, body { margin: 0; height: 100%; background: #07060f; color: #ece6ff; font: 14px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #hud { position: fixed; left: 10px; right: 10px; top: calc(8px + env(safe-area-inset-top)); pointer-events: none; text-shadow: 0 1px 3px #000; }
+  #title { font-weight: 650; letter-spacing: .01em; }
+  #stats { font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; margin-top: 3px; white-space: pre-wrap; opacity: .92; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; padding: 18px 8px calc(8px + env(safe-area-inset-bottom)); display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; background: linear-gradient(transparent, rgba(7,6,15,.88) 45%); }
+  button, select { font: inherit; color: #f1ecff; background: rgba(62,42,118,.6); border: 1px solid rgba(186,156,255,.35); border-radius: 10px; padding: 8px 11px; }
+  button.on { background: rgba(142,102,255,.7); border-color: rgba(220,200,255,.7); }
+  button:active { transform: translateY(1px); }
+  #panel { position: fixed; right: 8px; bottom: calc(66px + env(safe-area-inset-bottom)); width: min(330px, calc(100% - 16px)); background: rgba(14,10,30,.94); border: 1px solid rgba(186,156,255,.3); border-radius: 12px; padding: 10px 12px; display: none; }
+  #panel.open { display: block; }
+  #panel label { display: grid; grid-template-columns: 92px 1fr 52px; align-items: center; gap: 8px; margin: 5px 0; font-size: 13px; }
+  #panel output { font: 12px ui-monospace, Menlo, monospace; text-align: right; }
+  #panel .row { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  #panel p { margin: 6px 0 0; font-size: 12px; opacity: .8; }
+  #msg { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 28px; line-height: 1.5; }
+  #msg.show { display: flex; }
+  #soakbox { margin-top: 6px; font: 12px/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"><div id="title">Ink liquid lab · real MLS-MPM liquid on WebGPU</div><div id="stats">Starting…</div></div>
+<div id="bar">
+  <button data-form="horse">Horse</button><button data-form="bird">Bird</button><button data-form="whale">Whale</button><button data-form="cat">Cat</button><button data-form="puddle">Puddle</button>
+  <button id="auto" class="on">Auto</button>
+  <button id="fly">Fly through</button>
+  <select id="count" aria-label="Particles">
+    <option value="4096">4k</option><option value="8192">8k</option><option value="16384" selected>16k</option><option value="32768">32k</option><option value="65536">64k</option>
+  </select>
+  <button id="more" aria-label="Settings">⚙︎</button>
+</div>
+<div id="panel">
+  <label>Stiffness<input id="s_stiff" type="range" min="500" max="12000" step="100" value="4000"><output></output></label>
+  <label>Viscosity<input id="s_visc" type="range" min="0" max="4" step="0.05" value="1.2"><output></output></label>
+  <label>Gravity<input id="s_grav" type="range" min="0.2" max="1.2" step="0.05" value="0.8"><output></output></label>
+  <label>Pull<input id="s_pull" type="range" min="5" max="120" step="1" value="45"><output></output></label>
+  <label>Damping<input id="s_damp" type="range" min="0" max="20" step="0.5" value="6"><output></output></label>
+  <div class="row"><button id="soak">Run 10-min soak test</button><button id="reset">Reset</button></div>
+  <div id="soakbox"></div>
+  <p>Drag to orbit, pinch or scroll to zoom. The forms come from the game's baked shapes; when there isn't enough ink for a form, it is filled as a hollow skin and the rest pools.</p>
+</div>
+<div id="msg"></div>
+<script type="module">
+// ---------------------------------------------------------------------------
+// Ink liquid lab (Violet Flame, KoiFlame Studios — Phase 1 of
+// docs/liquid-simulation.md). A standalone test of real liquid ink:
+//   * MLS-MPM (Hu et al. 2018) in WebGPU compute shaders: particles carry
+//     mass and velocity; pressure (a stiff equation of state) keeps volume,
+//     viscosity makes it thick; gravity, the ground and a box hold it.
+//   * Steered into the five forms baked from the game (ink-sdf.bin.gz) by a
+//     pull toward/into each shape plus damping (geometric potential +
+//     feedback, Hong & Kim 2004 / Shi & Yu 2005). Too little ink for a form:
+//     only a skin is filled (hollow), the rest stays in the pool.
+//   * Choreography like the game: melt (pull off: it really collapses),
+//     gather (into a mound), rise (the pull switches on from the middle out
+//     and bottom up), hold (wobbling, it settles).
+//   * Drawn as glossy particle impostors in the ink look (no surface
+//     reconstruction yet — that is Phase 3).
+//   * Measures: fps, CPU frame time, GPU time (if the browser offers
+//     timestamp queries), max speed, non-finite particles (resets), and a
+//     10-minute soak test.
+// No dependencies. Needs WebGPU (Chrome/Edge 113+, Android Chrome 121+ on
+// Android 12+, Safari 26).
+// ---------------------------------------------------------------------------
+const $ = (s) => document.querySelector(s);
+const statsEl = $('#stats');
+const fail = (html) => { $('#msg').innerHTML = html; $('#msg').classList.add('show'); statsEl.textContent = ''; };
+
+// --- Simulation domain (the creature's own frame: metres, y up) -------------
+const SPACING = 0.5;                    // particle spacing, cells (8 per cell)
+const REST = 8;                         // rest density, particles per cell
+// The resolution follows the particle count: the ink totals ~40 m³ (enough
+// for the whale's 25 cm skin plus the pool), so more particles means finer
+// ink — and a finer, costlier grid. The box is 22 × 9.6 × 22 m. Particles a
+// form doesn't need sink into the pool and switch off (the reservoir).
+let SPACE_M = 0.14, H = 0.28, DOMAIN_MIN = [-11, -0.56, -11], DIM = [79, 35, 79], GROUND = 2, CELLS = DIM[0] * DIM[1] * DIM[2];
+function layout(n) {
+  SPACE_M = Math.cbrt(40 / n);
+  H = SPACE_M / SPACING;
+  DOMAIN_MIN = [-11, -2 * H, -11];
+  DIM = [Math.ceil(22 / H) + 1, Math.ceil((9.6 + 2 * H) / H) + 1, Math.ceil(22 / H) + 1];
+  GROUND = (0 - DOMAIN_MIN[1]) / H;
+  CELLS = DIM[0] * DIM[1] * DIM[2];
+}
+const DT = 1 / 240;                     // seconds per substep
+const FORMS = ['horse', 'bird', 'whale', 'cat', 'puddle'];
+const TIMING = { melt: 1.5, gather: 0.8, rise: 2.6 };
+
+if (!('gpu' in navigator)) {
+  fail('This browser has no WebGPU.<br>Try Chrome or Edge 113+, Chrome on Android 12+ (121+), or Safari on iOS / macOS 26.');
+  throw new Error('no WebGPU');
+}
+const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+if (!adapter) { fail('WebGPU is present but no GPU adapter is available on this device.'); throw new Error('no adapter'); }
+const hasTS = adapter.features.has('timestamp-query');
+const device = await adapter.requestDevice({ requiredFeatures: hasTS ? ['timestamp-query'] : [] });
+device.lost.then((info) => { if (info.reason !== 'destroyed') fail('The GPU device was lost (' + (info.message || info.reason) + ').<br>Reload the page to try again.'); });
+device.addEventListener?.('uncapturederror', (e) => { console.error('WebGPU error:', e.error?.message); errorText = e.error?.message || 'error'; });
+let errorText = '';
+
+const canvas = $('#c');
+const ctx = canvas.getContext('webgpu');
+const format = navigator.gpu.getPreferredCanvasFormat();
+ctx.configure({ device, format, alphaMode: 'opaque' });
+
+// --- The baked forms ----------------------------------------------------------
+async function loadInk() {
+  const urls = ['ink-sdf.bin.gz', 'ink-sdf.bin', '../models/shapeshifter/ink/ink-sdf.bin.gz', '../public/models/shapeshifter/ink/ink-sdf.bin.gz'];
+  for (const u of urls) {
+    try {
+      const r = await fetch(u);
+      if (!r.ok) continue;
+      let buf = new Uint8Array(await r.arrayBuffer());
+      if (buf[0] === 0x1f && buf[1] === 0x8b) {
+        if (!('DecompressionStream' in window)) throw new Error('no DecompressionStream');
+        buf = new Uint8Array(await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+      }
+      if (String.fromCharCode(buf[0], buf[1], buf[2], buf[3]) !== 'INK1') continue;
+      return buf;
+    } catch (e) { console.warn('ink load', u, e); }
+  }
+  throw new Error('ink-sdf.bin.gz not found next to this page');
+}
+let inkBuf;
+try { inkBuf = await loadInk(); } catch (e) { fail('Could not load the baked forms (ink-sdf.bin.gz).<br>' + e.message); throw e; }
+const hlen = new DataView(inkBuf.buffer, inkBuf.byteOffset).getUint32(4, true);
+const meta = JSON.parse(new TextDecoder().decode(inkBuf.subarray(8, 8 + hlen)));
+const base = 8 + hlen;
+const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' });
+const forms = {};
+const SHELLS = [0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.7, 1.0, 1.5];
+// The game's baked distances stop at ±0.6 m (enough to draw with). To steer
+// liquid from anywhere in the box, extend them with an exact Euclidean
+// distance transform (Felzenszwalb & Huttenlocher) of the inside/outside
+// mask: the baked values near the surface, the transform beyond.
+function dt1(f, n, out, v, z) {
+  let k = 0; v[0] = 0; z[0] = -1e20; z[1] = 1e20;
+  for (let q = 1; q < n; q++) {
+    let s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+    while (s <= z[k]) { k--; s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]); }
+    k++; v[k] = q; z[k] = s; z[k + 1] = 1e20;
+  }
+  k = 0;
+  for (let q = 0; q < n; q++) { while (z[k + 1] < q) k++; const dq = q - v[k]; out[q] = dq * dq + f[v[k]]; }
+}
+function edt3(seed, nx, ny, nz) {
+  // seed[i] true → distance 0. Returns squared distances in voxels².
+  const INF = 1e10, N3 = nx * ny * nz, g = new Float32Array(N3);
+  for (let i = 0; i < N3; i++) g[i] = seed[i] ? 0 : INF;
+  const mx = Math.max(nx, ny, nz);
+  const f = new Float64Array(mx), out = new Float64Array(mx), v = new Int32Array(mx), z = new Float64Array(mx + 1);
+  for (let k = 0; k < nz; k++) for (let j = 0; j < ny; j++) {
+    const o = (k * ny + j) * nx;
+    for (let i = 0; i < nx; i++) f[i] = g[o + i];
+    dt1(f, nx, out, v, z);
+    for (let i = 0; i < nx; i++) g[o + i] = out[i];
+  }
+  for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) {
+    for (let j = 0; j < ny; j++) f[j] = g[(k * ny + j) * nx + i];
+    dt1(f, ny, out, v, z);
+    for (let j = 0; j < ny; j++) g[(k * ny + j) * nx + i] = out[j];
+  }
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    for (let k = 0; k < nz; k++) f[k] = g[(k * ny + j) * nx + i];
+    dt1(f, nz, out, v, z);
+    for (let k = 0; k < nz; k++) g[(k * ny + j) * nx + i] = out[k];
+  }
+  return g;
+}
+const f32b = new Float32Array(1), u32b = new Uint32Array(f32b.buffer);
+function toHalf(x) {
+  f32b[0] = x; const b = u32b[0];
+  const sign = (b >>> 16) & 0x8000, e = ((b >>> 23) & 0xff) - 112;
+  if (e <= 0) return sign;
+  if (e >= 31) return sign | 0x7bff;
+  return sign | (e << 10) | ((b >>> 13) & 0x3ff);
+}
+statsEl.textContent = 'Preparing the forms…';
+await new Promise((r) => setTimeout(r, 0));
+for (const name of FORMS) {
+  const m = meta.forms[name];
+  const [nx, ny, nz] = m.dims;
+  const data = inkBuf.slice(base + m.offset, base + m.offset + m.bytes);
+  const N3 = nx * ny * nz;
+  const near = new Float32Array(N3), inside = new Uint8Array(N3), outside = new Uint8Array(N3);
+  for (let i = 0; i < N3; i++) { const d = (data[i] / 255 * 2 - 1) * m.range; near[i] = d; inside[i] = d < 0 ? 1 : 0; outside[i] = d < 0 ? 0 : 1; }
+  const toIn = edt3(inside, nx, ny, nz), toOut = edt3(outside, nx, ny, nz);
+  const field = new Float32Array(N3), half = new Uint16Array(N3);
+  for (let i = 0; i < N3; i++) {
+    const d = Math.abs(near[i]) < 0.5 * m.range * 0.95 ? near[i]
+      : near[i] >= 0 ? Math.max(0, Math.sqrt(toIn[i]) - 0.5) * m.voxel : -Math.max(0, Math.sqrt(toOut[i]) - 0.5) * m.voxel;
+    field[i] = d; half[i] = toHalf(d);
+  }
+  const tex = device.createTexture({ size: [nx, ny, nz], dimension: '3d', format: 'r16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  device.queue.writeTexture({ texture: tex }, half, { bytesPerRow: nx * 2, rowsPerImage: ny }, [nx, ny, nz]);
+  // Volumes: the whole form, and skins of each thickness.
+  const v3 = m.voxel ** 3;
+  let full = 0; const shell = SHELLS.map(() => 0);
+  for (let i = 0; i < N3; i++) {
+    const d = field[i];
+    if (d >= 0) continue;
+    full += v3;
+    for (let k = 0; k < SHELLS.length; k++) if (d > -SHELLS[k]) shell[k] += v3;
+  }
+  let ext = 0;
+  for (const x of [m.bmin[0], m.bmax[0]]) for (const z of [m.bmin[2], m.bmax[2]]) ext = Math.max(ext, Math.hypot(x, z));
+  forms[name] = {
+    tex, top: m.top, ext, full, shell,
+    sdfOrigin: m.origin.map((o) => o - m.voxel / 2),
+    sdfSize: [nx * m.voxel, ny * m.voxel, nz * m.voxel],
+    range: m.range,
+    view: tex.createView(),
+  };
+}
+
+// --- WGSL: the solver -----------------------------------------------------------
+const SIM = /* wgsl */ `
+struct Params {
+  dim: vec3u, n: u32,
+  dt: f32, gravity: f32, rest: f32, stiff: f32,
+  visc: f32, pull: f32, damp: f32, dmax: f32,
+  shell: f32, level: f32, h: f32, ground: f32,
+  origin: vec3f, gatherK: f32,
+  sdfOrigin: vec3f, skin: f32,
+  sdfSize: vec3f, sdfRange: f32,
+  center: vec3f, vmax: f32,
+  pusher: vec4f,
+  pusherR: f32, friction: f32, frame: u32, support: f32,
+  formCount: u32, moundR: f32, activeCount: u32, poolR: f32,
+}
+struct Particle { x: vec3f, alive: f32, v: vec3f, age: f32, C: mat3x3f }
+struct CellA { vx: atomic<i32>, vy: atomic<i32>, vz: atomic<i32>, m: atomic<i32> }
+struct Stats { maxSpeed: atomic<u32>, bad: atomic<u32>, a: u32, b: u32 }
+
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read_write> parts: array<Particle>;
+@group(0) @binding(2) var<storage, read_write> gridA: array<CellA>;
+@group(0) @binding(3) var<storage, read_write> gridF: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> stats: Stats;
+@group(1) @binding(0) var sdfTex: texture_3d<f32>;
+@group(1) @binding(1) var sdfSamp: sampler;
+
+const FP: f32 = 100000.0;
+fn enc(f: f32) -> i32 { return i32(clamp(f * FP, -2.0e9, 2.0e9)); }
+fn dec(i: i32) -> f32 { return f32(i) / FP; }
+fn cid(c: vec3i) -> u32 { return u32(c.x) + P.dim.x * (u32(c.y) + P.dim.y * u32(c.z)); }
+fn finite(f: f32) -> bool { return (bitcast<u32>(f) & 0x7f800000u) != 0x7f800000u; }
+fn hash11(x: f32) -> f32 { return fract(sin(x * 12.9898) * 43758.5453); }
+
+@compute @workgroup_size(64)
+fn clearGrid(@builtin(global_invocation_id) g: vec3u) {
+  let i = g.x;
+  if (i >= P.dim.x * P.dim.y * P.dim.z) { return; }
+  atomicStore(&gridA[i].vx, 0); atomicStore(&gridA[i].vy, 0);
+  atomicStore(&gridA[i].vz, 0); atomicStore(&gridA[i].m, 0);
+}
+
+fn weights(d: vec3f) -> array<vec3f, 3> {
+  return array<vec3f, 3>(0.5 * (0.5 - d) * (0.5 - d), 0.75 - d * d, 0.5 * (0.5 + d) * (0.5 + d));
+}
+
+// Mass and momentum to the grid (APIC).
+@compute @workgroup_size(64)
+fn p2g1(@builtin(global_invocation_id) g: vec3u) {
+  let i = g.x;
+  if (i >= P.n) { return; }
+  let p = parts[i];
+  if (p.alive <= 0.0) { return; }
+  let cell = vec3i(floor(p.x));
+  var w = weights(p.x - vec3f(cell) - 0.5);
+  for (var gx = 0; gx < 3; gx++) {
+    for (var gy = 0; gy < 3; gy++) {
+      for (var gz = 0; gz < 3; gz++) {
+        let wt = w[gx].x * w[gy].y * w[gz].z * p.alive;
+        let c = cell + vec3i(gx - 1, gy - 1, gz - 1);
+        let dist = vec3f(c) - p.x + 0.5;
+        let mom = wt * (p.v + p.C * dist);
+        let k = cid(c);
+        atomicAdd(&gridA[k].m, enc(wt));
+        atomicAdd(&gridA[k].vx, enc(mom.x));
+        atomicAdd(&gridA[k].vy, enc(mom.y));
+        atomicAdd(&gridA[k].vz, enc(mom.z));
+      }
+    }
+  }
+}
+
+// Pressure and viscosity, as momentum to the grid.
+@compute @workgroup_size(64)
+fn p2g2(@builtin(global_invocation_id) g: vec3u) {
+  let i = g.x;
+  if (i >= P.n) { return; }
+  let p = parts[i];
+  if (p.alive <= 0.0) { return; }
+  let cell = vec3i(floor(p.x));
+  var w = weights(p.x - vec3f(cell) - 0.5);
+  var density = 0.0;
+  for (var gx = 0; gx < 3; gx++) {
+    for (var gy = 0; gy < 3; gy++) {
+      for (var gz = 0; gz < 3; gz++) {
+        let wt = w[gx].x * w[gy].y * w[gz].z;
+        density += wt * dec(atomicLoad(&gridA[cid(cell + vec3i(gx - 1, gy - 1, gz - 1))].m));
+      }
+    }
+  }
+  let volume = p.alive / max(density, 0.5);
+  let ratio = density / P.rest;
+  let pressure = max(-0.1, P.stiff * (ratio * ratio * ratio * ratio - 1.0));
+  let stress = mat3x3f(vec3f(-pressure, 0.0, 0.0), vec3f(0.0, -pressure, 0.0), vec3f(0.0, 0.0, -pressure))
+             + P.visc * (p.C + transpose(p.C));
+  let term = (-volume * 4.0 * P.dt) * stress;
+  for (var gx = 0; gx < 3; gx++) {
+    for (var gy = 0; gy < 3; gy++) {
+      for (var gz = 0; gz < 3; gz++) {
+        let wt = w[gx].x * w[gy].y * w[gz].z;
+        let c = cell + vec3i(gx - 1, gy - 1, gz - 1);
+        let dist = vec3f(c) - p.x + 0.5;
+        let mom = term * (wt * dist);
+        let k = cid(c);
+        atomicAdd(&gridA[k].vx, enc(mom.x));
+        atomicAdd(&gridA[k].vy, enc(mom.y));
+        atomicAdd(&gridA[k].vz, enc(mom.z));
+      }
+    }
+  }
+}
+
+fn sdf(wp: vec3f) -> f32 {
+  let uvw = (wp - P.sdfOrigin) / P.sdfSize;
+  let d = textureSampleLevel(sdfTex, sdfSamp, clamp(uvw, vec3f(0.0), vec3f(1.0)), 0.0).r;
+  let e = max(abs(uvw - 0.5) - 0.5, vec3f(0.0)) * P.sdfSize;
+  return d + length(e);
+}
+
+// Velocities; gravity; the forces that steer the ink; the ground and walls.
+@compute @workgroup_size(64)
+fn updateGrid(@builtin(global_invocation_id) g: vec3u) {
+  let i = g.x;
+  let nx = P.dim.x; let ny = P.dim.y;
+  if (i >= nx * ny * P.dim.z) { return; }
+  let m = dec(atomicLoad(&gridA[i].m));
+  if (m <= 1e-4) { gridF[i] = vec4f(0.0); return; }
+  let c = vec3i(i32(i % nx), i32((i / nx) % ny), i32(i / (nx * ny)));
+  var v = vec3f(dec(atomicLoad(&gridA[i].vx)), dec(atomicLoad(&gridA[i].vy)), dec(atomicLoad(&gridA[i].vz))) / m;
+  v.y += P.gravity * P.dt;
+  let node = vec3f(c) + 0.5;
+  // Something flying through (Shion): pushes ink away and down.
+  if (P.pusher.w > 0.0) {
+    let dv = node - P.pusher.xyz;
+    let r = length(dv);
+    if (r < P.pusherR) {
+      let k = 1.0 - r / P.pusherR;
+      v += (normalize(dv + vec3f(0.0, -0.6 * r, 0.0) + vec3f(1e-4)) * P.pusher.w * k) * P.dt;
+    }
+  }
+  // Ground (with friction) and the box.
+  if (node.y < P.ground + 0.5) {
+    if (v.y < 0.0) { v.y = 0.0; }
+    v.x *= (1.0 - P.friction); v.z *= (1.0 - P.friction);
+  }
+  if (c.x < 2 && v.x < 0.0) { v.x = 0.0; }
+  if (c.x > i32(nx) - 3 && v.x > 0.0) { v.x = 0.0; }
+  if (c.z < 2 && v.z < 0.0) { v.z = 0.0; }
+  if (c.z > i32(P.dim.z) - 3 && v.z > 0.0) { v.z = 0.0; }
+  if (c.y > i32(ny) - 3 && v.y > 0.0) { v.y = 0.0; }
+  gridF[i] = vec4f(v, m);
+}
+
+// Back to the particles: new velocity and affine term, then move.
+@compute @workgroup_size(64)
+fn g2p(@builtin(global_invocation_id) g: vec3u) {
+  let i = g.x;
+  if (i >= P.n) { return; }
+  var p = parts[i];
+  let want = i < P.activeCount;
+  if (p.alive <= 0.0) {
+    // The reservoir: a switched-off particle wanted again comes up out of
+    // the pool (small, then grows in).
+    if (want) {
+      let h1 = hash11(f32(i) * 0.6180339 + f32(P.frame) * 0.1234);
+      let h2 = hash11(f32(i) * 1.3247 + f32(P.frame) * 0.4567);
+      let h3 = hash11(f32(i) * 2.1213 + f32(P.frame) * 0.7891);
+      let a = h1 * 6.2831853;
+      let r = sqrt(h2) * P.poolR * 0.8;
+      p.x = vec3f(P.center.x + cos(a) * r, P.ground + 0.7 + h3 * 1.5, P.center.z + sin(a) * r);
+      p.v = vec3f(0.0, -2.0, 0.0);
+      p.C = mat3x3f(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+      p.alive = 0.05;
+      p.age = 0.0;
+      parts[i] = p;
+    }
+    return;
+  }
+  let cell = vec3i(floor(p.x));
+  var w = weights(p.x - vec3f(cell) - 0.5);
+  var v = vec3f(0.0);
+  var B = mat3x3f(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+  for (var gx = 0; gx < 3; gx++) {
+    for (var gy = 0; gy < 3; gy++) {
+      for (var gz = 0; gz < 3; gz++) {
+        let wt = w[gx].x * w[gy].y * w[gz].z;
+        let c = cell + vec3i(gx - 1, gy - 1, gz - 1);
+        let dist = vec3f(c) - p.x + 0.5;
+        let wv = gridF[cid(c)].xyz * wt;
+        B += mat3x3f(wv * dist.x, wv * dist.y, wv * dist.z);
+        v += wv;
+      }
+    }
+  }
+  // Steering: the first formCount particles are the creature, the rest
+  // are the pool. Pull them toward and into the form (or its skin), only
+  // below the rising front; damp what has arrived so it settles; a held
+  // form carries most of its own weight (still liquid: it sags and wobbles).
+  if (i < P.formCount && P.pull > 0.0) {
+    let wp = P.origin + p.x * P.h;
+    var d = 0.0;
+    var n = vec3f(0.0, 1.0, 0.0);
+    if (P.moundR > 0.0) {
+      d = length(wp) - P.moundR;
+      n = normalize(wp + vec3f(0.0, 1e-3, 0.0));
+    } else {
+      d = sdf(wp);
+      let e = 0.08;
+      n = normalize(vec3f(
+        sdf(wp + vec3f(e, 0.0, 0.0)) - sdf(wp - vec3f(e, 0.0, 0.0)),
+        sdf(wp + vec3f(0.0, e, 0.0)) - sdf(wp - vec3f(0.0, e, 0.0)),
+        sdf(wp + vec3f(0.0, 0.0, e)) - sdf(wp - vec3f(0.0, 0.0, e))) + vec3f(1e-6));
+    }
+    let front = wp.y + 0.45 * length(wp.xz);
+    let gate = clamp((P.level - front) / 0.6, 0.0, 1.0);
+    if (gate > 0.0) {
+      var ds = d;
+      var ns = n;
+      let inner = -(d + P.shell);           // > d deep inside a hollow form
+      if (inner > d) { ds = inner; ns = -n; }
+      v += (-P.pull * clamp(ds + P.skin, 0.0, P.dmax) / P.h) * ns * (P.dt * gate);
+      let arrived = 1.0 - smoothstep(0.0, 0.6, d);
+      v *= 1.0 / (1.0 + P.damp * arrived * gate * P.dt);
+      let held = 1.0 - smoothstep(-0.1, 0.25, ds);
+      v.y -= P.gravity * P.support * held * gate * P.dt;
+    }
+  }
+  // The pool's own ink settles into a flat disc round the creature's feet.
+  if (i >= P.formCount && want) {
+    let wp = P.origin + p.x * P.h;
+    let rr = length(wp.xz);
+    let out = rr - (P.poolR * P.h - 1.0);
+    if (out > 0.0) { v -= vec3f(wp.x / rr, 0.0, wp.z / rr) * (min(out, 1.0) * 6.0 / P.h) * P.dt; }
+    else if (rr > 0.3) { v += vec3f(-wp.x / rr, 0.0, -wp.z / rr) * (1.5 / P.h) * P.dt; }
+  }
+  let sp = length(v);
+  if (sp > P.vmax) { v *= P.vmax / sp; }
+  p.C = B * 4.0;
+  p.v = v;
+  p.x += v * P.dt;
+  let lo = vec3f(1.0, P.ground, 1.0);
+  let hi = vec3f(f32(P.dim.x) - 2.0, f32(P.dim.y) - 2.0, f32(P.dim.z) - 2.0);
+  p.x = clamp(p.x, lo, hi);
+  p.age += P.dt;
+  // Grow in when wanted; when not, sink away once down in the pool.
+  if (want) {
+    p.alive = min(1.0, p.alive + P.dt * 4.0);
+  } else if (p.x.y < P.ground + 1.2 && length(p.x.xz - P.center.xz) < P.poolR) {
+    p.alive = max(0.0, p.alive - P.dt * 4.0);
+  }
+  // Watchdog: count non-finite particles and put them back in the pool.
+  if (!(finite(p.x.x) && finite(p.x.y) && finite(p.x.z) && finite(v.x) && finite(v.y) && finite(v.z))) {
+    atomicAdd(&stats.bad, 1u);
+    p.x = vec3f(P.center.x, P.ground + 0.6, P.center.z);
+    p.v = vec3f(0.0);
+    p.C = mat3x3f(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+  } else {
+    atomicMax(&stats.maxSpeed, u32(min(sp, 1.0e6) * 100.0));
+  }
+  parts[i] = p;
+}
+`;
+
+// --- WGSL: drawing ----------------------------------------------------------------
+const DRAW = /* wgsl */ `
+struct View {
+  viewProj: mat4x4f, invViewProj: mat4x4f, view: mat4x4f, proj: mat4x4f,
+  camPos: vec3f, radius: f32,
+  origin: vec3f, h: f32,
+  light: vec3f, time: f32,
+}
+@group(0) @binding(0) var<uniform> V: View;
+
+const ZENITH = vec3f(0.006, 0.005, 0.022);
+const MID = vec3f(0.04, 0.024, 0.10);
+const HORIZON = vec3f(0.30, 0.15, 0.56);
+const GROUND = vec3f(0.018, 0.014, 0.04);
+
+fn hash3(p: vec3f) -> f32 {
+  var q = fract(p * 0.3183099 + vec3f(0.71, 0.113, 0.419));
+  q *= 17.0;
+  return fract(q.x * q.y * q.z * (q.x + q.y + q.z));
+}
+fn sky(d: vec3f) -> vec3f {
+  let y = d.y;
+  var col = mix(HORIZON, MID, smoothstep(0.0, 0.16, y));
+  col = mix(col, ZENITH, smoothstep(0.10, 0.85, y));
+  let band = exp(-pow(y / 0.05, 2.0));
+  col += HORIZON * band * 0.5;
+  // stars
+  let q = d * 260.0;
+  let c = floor(q);
+  let h = hash3(c);
+  if (h > 0.985 && y > 0.03) {
+    let sp = 0.25 + 0.5 * vec3f(hash3(c + 1.37), hash3(c + 2.71), hash3(c + 5.13));
+    col += vec3f(0.9, 0.85, 1.0) * (1.0 - smoothstep(0.05, 0.2, length(fract(q) - sp))) * (h - 0.985) * 60.0 * smoothstep(0.03, 0.2, y);
+  }
+  return col;
+}
+// The ink mirrors a simpler sky: dark overhead, a bright band of horizon glow.
+fn mirror(r: vec3f) -> vec3f {
+  let band = exp(-pow((r.y - 0.06) / 0.1, 2.0));
+  var env = mix(ZENITH * 2.0, HORIZON * 1.4, band);
+  env *= mix(0.15, 1.0, smoothstep(-0.12, 0.0, r.y));
+  return env;
+}
+fn toSRGB(c: vec3f) -> vec3f {
+  // gentle filmic curve, then gamma
+  let x = c * 1.2;
+  let t = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+  return pow(clamp(t, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
+}
+
+// Background: sky, and the ground plane (with its depth).
+struct BgOut { @builtin(position) pos: vec4f, @location(0) ndc: vec2f }
+@vertex fn bgVS(@builtin(vertex_index) i: u32) -> BgOut {
+  var tri = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  let p = tri[i];
+  var o: BgOut; o.pos = vec4f(p, 0.0, 1.0); o.ndc = p; return o;
+}
+struct FOut { @location(0) color: vec4f, @builtin(frag_depth) depth: f32 }
+@fragment fn bgFS(i: BgOut) -> FOut {
+  let a = V.invViewProj * vec4f(i.ndc, 0.0, 1.0);
+  let b = V.invViewProj * vec4f(i.ndc, 1.0, 1.0);
+  let ro = a.xyz / a.w;
+  let rd = normalize(b.xyz / b.w - ro);
+  var o: FOut;
+  if (rd.y < -1e-4) {
+    let t = -V.camPos.y / rd.y;
+    let p = V.camPos + rd * t;
+    let n = hash3(floor(vec3f(p.x, 0.0, p.z) * 3.0)) * 0.25 + hash3(floor(vec3f(p.x, 0.0, p.z) * 0.7)) * 0.5;
+    var col = GROUND * (0.8 + n * 0.5);
+    let r = length(p.xz);
+    col *= 0.6 + 0.4 * smoothstep(3.0, 9.0, r);
+    col = mix(col, sky(vec3f(rd.x, 0.0, rd.z)) * 0.5, clamp(t / 220.0, 0.0, 1.0));
+    let clip = V.viewProj * vec4f(p, 1.0);
+    o.depth = clamp(clip.z / clip.w, 0.0, 1.0);
+    o.color = vec4f(toSRGB(col), 1.0);
+  } else {
+    o.depth = 1.0;
+    o.color = vec4f(toSRGB(sky(rd)), 1.0);
+  }
+  return o;
+}
+
+// Particles as small glossy spheres of ink.
+struct POut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) vc: vec3f, @location(2) speed: f32, @location(3) rad: f32 }
+@vertex fn pVS(@builtin(vertex_index) vi: u32, @location(0) px: vec3f, @location(1) alive: f32, @location(2) pv: vec3f) -> POut {
+  var quad = array<vec2f, 6>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0));
+  let corner = quad[vi];
+  let world = V.origin + px * V.h;
+  let vc = (V.view * vec4f(world, 1.0)).xyz;
+  var o: POut;
+  let rad = V.radius * (0.25 + 0.75 * clamp(alive, 0.0, 1.0));
+  o.pos = V.proj * vec4f(vc + vec3f(corner * rad, 0.0), 1.0);
+  o.uv = corner;
+  o.vc = vc;
+  o.speed = length(pv) * V.h;
+  o.rad = rad;
+  if (alive <= 0.001) { o.pos = vec4f(3.0, 3.0, 3.0, 1.0); }
+  return o;
+}
+@fragment fn pFS(i: POut) -> FOut {
+  let r2 = dot(i.uv, i.uv);
+  if (r2 > 1.0) { discard; }
+  let n = vec3f(i.uv, sqrt(1.0 - r2));
+  let p = i.vc + n * i.rad;
+  let clip = V.proj * vec4f(p, 1.0);
+  var o: FOut;
+  o.depth = clip.z / clip.w;
+  let rot = mat3x3f(V.view[0].xyz, V.view[1].xyz, V.view[2].xyz);
+  let inv = transpose(rot);
+  let vdir = normalize(-p);
+  let nw = inv * n;
+  let rw = inv * reflect(-vdir, n);
+  let nv = max(dot(n, vdir), 0.0);
+  let fres = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
+  let l = normalize(V.light);
+  let rl = max(dot(rw, l), 0.0);
+  var col = vec3f(0.010, 0.010, 0.016) * (0.3 + max(dot(nw, l), 0.0));
+  col += mirror(rw) * (0.08 + fres * 0.95);
+  col += vec3f(0.80, 0.72, 1.0) * (pow(rl, 180.0) * 3.0 + pow(rl, 24.0) * 0.18);
+  col += vec3f(0.13, 0.22, 0.19) * pow(1.0 - nv, 3.0) * 0.25;
+  // fast ink catches a little more light (splashes read in motion)
+  col += HORIZON * smoothstep(3.0, 12.0, i.speed) * 0.08;
+  o.color = vec4f(toSRGB(col), 1.0);
+  return o;
+}
+`;
+
+const simModule = device.createShaderModule({ code: SIM });
+const drawModule = device.createShaderModule({ code: DRAW });
+for (const [name, mod] of [['solver', simModule], ['drawing', drawModule]]) {
+  const info = await mod.getCompilationInfo?.();
+  const errs = info ? info.messages.filter((m) => m.type === 'error') : [];
+  if (errs.length) { fail('Shader error (' + name + '):<br>' + errs.map((e) => `${e.lineNum}:${e.linePos} ${e.message}`).join('<br>')); throw new Error('shader'); }
+}
+
+const simBGL = device.createBindGroupLayout({ entries: [
+  { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+  { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+  { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+  { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+  { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+] });
+const sdfBGL = device.createBindGroupLayout({ entries: [
+  { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float', viewDimension: '3d' } },
+  { binding: 1, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+] });
+const simLayout = device.createPipelineLayout({ bindGroupLayouts: [simBGL, sdfBGL] });
+const pipe = (entry) => device.createComputePipeline({ layout: simLayout, compute: { module: simModule, entryPoint: entry } });
+const P = { clear: pipe('clearGrid'), p2g1: pipe('p2g1'), p2g2: pipe('p2g2'), grid: pipe('updateGrid'), g2p: pipe('g2p') };
+for (const name of FORMS) forms[name].bg = device.createBindGroup({ layout: sdfBGL, entries: [{ binding: 0, resource: forms[name].view }, { binding: 1, resource: sampler }] });
+
+const viewBGL = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }] });
+const drawLayout = device.createPipelineLayout({ bindGroupLayouts: [viewBGL] });
+const depthFormat = 'depth24plus';
+const bgPipe = device.createRenderPipeline({
+  layout: drawLayout,
+  vertex: { module: drawModule, entryPoint: 'bgVS' },
+  fragment: { module: drawModule, entryPoint: 'bgFS', targets: [{ format }] },
+  primitive: { topology: 'triangle-list' },
+  depthStencil: { format: depthFormat, depthWriteEnabled: true, depthCompare: 'always' },
+});
+const partPipe = device.createRenderPipeline({
+  layout: drawLayout,
+  vertex: { module: drawModule, entryPoint: 'pVS', buffers: [{ arrayStride: 80, stepMode: 'instance', attributes: [
+    { shaderLocation: 0, offset: 0, format: 'float32x3' },
+    { shaderLocation: 1, offset: 12, format: 'float32' },
+    { shaderLocation: 2, offset: 16, format: 'float32x3' },
+  ] }] },
+  fragment: { module: drawModule, entryPoint: 'pFS', targets: [{ format }] },
+  primitive: { topology: 'triangle-list' },
+  depthStencil: { format: depthFormat, depthWriteEnabled: true, depthCompare: 'less' },
+});
+
+// --- Buffers ---------------------------------------------------------------------
+const params = new ArrayBuffer(176);
+const pf = new Float32Array(params), pu = new Uint32Array(params);
+const paramBuf = device.createBuffer({ size: 176, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+const viewData = new Float32Array(76);
+const viewBuf = device.createBuffer({ size: viewData.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+const viewBG = device.createBindGroup({ layout: viewBGL, entries: [{ binding: 0, resource: { buffer: viewBuf } }] });
+let gridA = null, gridF = null;
+const statsBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+const statsRead = device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+let querySet = null, tsResolve = null, tsRead = null;
+if (hasTS) {
+  querySet = device.createQuerySet({ type: 'timestamp', count: 2 });
+  tsResolve = device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+  tsRead = device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+}
+let N = 0, partBuf = null, simBG = null;
+
+function seedParticles(n) {
+  // A shallow round pool of ink at the centre, on a jittered lattice, with
+  // the most central particles first: they become the creature.
+  const cx = -DOMAIN_MIN[0] / H, cz = -DOMAIN_MIN[2] / H;
+  const layers = 3;
+  const R = Math.sqrt((n / layers) * SPACING * SPACING / Math.PI) + 1;
+  let rnd = 12345;
+  const rand = () => ((rnd = (rnd * 16807) % 2147483647) / 2147483647);
+  const pts = [];
+  for (let L = 0; L < layers + 2 && pts.length < n * 1.2; L++) {
+    for (let gz = -R; gz <= R; gz += SPACING) {
+      for (let gx = -R; gx <= R; gx += SPACING) {
+        if (gx * gx + gz * gz > R * R) continue;
+        pts.push([gx + (rand() - 0.5) * 0.2, 0.25 + L * SPACING + (rand() - 0.5) * 0.1, gz + (rand() - 0.5) * 0.2]);
+      }
+    }
+  }
+  pts.sort((a, b) => (a[0] * a[0] + a[2] * a[2] + 9 * a[1] * a[1]) - (b[0] * b[0] + b[2] * b[2] + 9 * b[1] * b[1]));
+  const data = new Float32Array(n * 20);
+  for (let k = 0; k < n; k++) {
+    const q = pts[k], o = k * 20;
+    data[o] = cx + q[0]; data[o + 1] = GROUND + q[1]; data[o + 2] = cz + q[2]; data[o + 3] = 1;
+  }
+  return data;
+}
+
+function build(n) {
+  N = n;
+  activeNow = n;
+  layout(n);
+  gridA?.destroy(); gridF?.destroy();
+  gridA = device.createBuffer({ size: CELLS * 16, usage: GPUBufferUsage.STORAGE });
+  gridF = device.createBuffer({ size: CELLS * 16, usage: GPUBufferUsage.STORAGE });
+  partBuf?.destroy();
+  partBuf = device.createBuffer({ size: n * 80, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(partBuf, 0, seedParticles(n));
+  simBG = device.createBindGroup({ layout: simBGL, entries: [
+    { binding: 0, resource: { buffer: paramBuf } },
+    { binding: 1, resource: { buffer: partBuf } },
+    { binding: 2, resource: { buffer: gridA } },
+    { binding: 3, resource: { buffer: gridF } },
+    { binding: 4, resource: { buffer: statsBuf } },
+  ] });
+}
+
+// --- Choreography ------------------------------------------------------------------
+const ui = { stiff: 4000, visc: 1.2, grav: 0.8, pull: 45, damp: 6 };
+let target = 'horse', next = null, phase = 'gather', phaseT = 0.3, holdT = 0;
+let auto = true, autoIdx = 0;
+const AUTO_SEQ = ['horse', 'bird', 'whale', 'cat', 'puddle', 'bird', 'horse', 'whale', 'puddle'];
+let fly = null; // { t }
+let resets = 0, badTotal = 0, maxSpeed = 0, activeNow = 0;
+const ease = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
+
+function change(to) {
+  if (!forms[to]) return;
+  if ((phase === 'hold' || phase === 'rise') && to === target) return;
+  next = to; phase = 'melt'; phaseT = 0;
+  for (const b of document.querySelectorAll('[data-form]')) b.classList.toggle('on', b.dataset.form === to);
+}
+// How much of the ink a form takes, and whether it must be hollow: a form
+// may use up to 80% of the particles; a bigger one is filled as a skin.
+const POOL_R = 2.6; // m
+function poolKeep() { return Math.round((1.5 * Math.PI * POOL_R * POOL_R) / (SPACE_M * SPACE_M)); }
+function plan(name) {
+  const f = forms[name];
+  const pv = SPACE_M ** 3;
+  const budget = (N - poolKeep()) * pv;
+  let shell = 99, vol = f.full;
+  if (f.full > budget) {
+    shell = SHELLS[0]; vol = f.shell[0];
+    for (let k = 0; k < SHELLS.length; k++) if (f.shell[k] <= budget) { shell = SHELLS[k]; vol = f.shell[k]; }
+  }
+  const count = Math.min(N, Math.ceil((vol / pv) * 1.08));
+  return { shell, count, active: Math.min(N, count + poolKeep()) };
+}
+
+function stepChoreo(dt) {
+  phaseT += dt;
+  let pull = 0, level = 99, moundR = 0, support = 0;
+  const upcoming = plan(next || target);
+  let { shell, count, active } = plan(target);
+  // While changing, the pool keeps what the next form needs: spare ink sinks
+  // away as it lands in the pool, missing ink comes up out of it.
+  if (phase !== 'hold') active = upcoming.active;
+  if (phase === 'melt') {
+    // Pull off: the creature really collapses into the pool.
+    if (phaseT > TIMING.melt) { phase = 'gather'; phaseT = 0; }
+  } else if (phase === 'gather') {
+    // The ink for the next form heaps into a dome in the middle of the pool.
+    pull = ui.pull * 0.6; support = 0.5;
+    count = upcoming.count; shell = 99;
+    moundR = Math.cbrt((count * SPACE_M ** 3 * 1.5) / Math.PI);
+    if (phaseT > TIMING.gather) { if (next) { target = next; next = null; } phase = 'rise'; phaseT = 0; }
+  } else if (phase === 'rise') {
+    const f = forms[target];
+    pull = ui.pull; support = 0.85;
+    level = -0.4 + (f.top + 0.8 + 0.45 * f.ext + 0.4) * ease(phaseT / TIMING.rise);
+    if (phaseT > TIMING.rise) { phase = 'hold'; phaseT = 0; holdT = 0; }
+  } else {
+    support = 0.85;
+    pull = ui.pull;
+    holdT += dt;
+    if (auto && holdT > 7) { autoIdx = (autoIdx + 1) % AUTO_SEQ.length; change(AUTO_SEQ[autoIdx]); }
+  }
+  // The fly-through: something sweeps across at 2.2 m, 18 m/s.
+  let pusher = [0, 0, 0, 0];
+  if (fly) {
+    fly.t += dt;
+    const u = fly.t / 1.2;
+    if (u > 1) fly = null;
+    else {
+      const x = -10 + 20 * u, z = -3 + 6 * u, y = 2.4 - 0.6 * Math.sin(u * Math.PI);
+      pusher = [(x - DOMAIN_MIN[0]) / H, (y - DOMAIN_MIN[1]) / H, (z - DOMAIN_MIN[2]) / H, 260];
+    }
+  }
+  // Bring spare ink up out of the pool gradually (all at once would crowd it).
+  const rate = Math.max(400, N * 0.12) * dt;
+  activeNow = active < activeNow ? active : Math.min(active, activeNow + rate);
+  return { pull, level, moundR, support, shell, count, active: Math.round(activeNow), pusher };
+}
+
+function writeParams(c, frameNo) {
+  const f = forms[target];
+  pu[0] = DIM[0]; pu[1] = DIM[1]; pu[2] = DIM[2]; pu[3] = N;
+  pf[4] = DT; pf[5] = -9.81 * ui.grav / H; pf[6] = REST; pf[7] = ui.stiff;
+  pf[8] = ui.visc; pf[9] = c.pull; pf[10] = ui.damp; pf[11] = 1.5;
+  pf[12] = c.shell; pf[13] = c.level; pf[14] = H; pf[15] = GROUND;
+  pf[16] = DOMAIN_MIN[0]; pf[17] = DOMAIN_MIN[1]; pf[18] = DOMAIN_MIN[2]; pf[19] = 0;
+  pf[20] = f.sdfOrigin[0]; pf[21] = f.sdfOrigin[1]; pf[22] = f.sdfOrigin[2]; pf[23] = 0.1;
+  pf[24] = f.sdfSize[0]; pf[25] = f.sdfSize[1]; pf[26] = f.sdfSize[2]; pf[27] = f.range;
+  pf[28] = -DOMAIN_MIN[0] / H; pf[29] = GROUND; pf[30] = -DOMAIN_MIN[2] / H; pf[31] = 40 / H;
+  pf[32] = c.pusher[0]; pf[33] = c.pusher[1]; pf[34] = c.pusher[2]; pf[35] = c.pusher[3];
+  pf[36] = 2.2 / H; pf[37] = 0.08; pu[38] = frameNo; pf[39] = c.support;
+  pu[40] = c.count; pf[41] = c.moundR; pu[42] = c.active; pf[43] = (POOL_R + 1.0) / H;
+  device.queue.writeBuffer(paramBuf, 0, params);
+}
+
+// --- Camera ------------------------------------------------------------------------
+const cam = { yaw: 0.75, pitch: 0.22, dist: 24, target: [0, 2.4, 0], fov: 50 };
+function mat4Persp(out, fovy, aspect, near, far) {
+  const f = 1 / Math.tan(fovy / 2);
+  out.fill(0);
+  out[0] = f / aspect; out[5] = f; out[10] = far / (near - far); out[11] = -1; out[14] = (near * far) / (near - far);
+  return out;
+}
+function mat4LookAt(out, eye, at, up) {
+  let zx = eye[0] - at[0], zy = eye[1] - at[1], zz = eye[2] - at[2];
+  let l = Math.hypot(zx, zy, zz); zx /= l; zy /= l; zz /= l;
+  let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+  l = Math.hypot(xx, xy, xz); xx /= l; xy /= l; xz /= l;
+  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
+  out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
+  out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
+  out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+  out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+  out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+  out[15] = 1;
+  return out;
+}
+function mat4Mul(out, a, b) {
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+    out[c * 4 + r] = s;
+  }
+  return out;
+}
+function mat4Inv(out, m) {
+  const a = m, inv = new Float32Array(16);
+  inv[0] = a[5]*a[10]*a[15]-a[5]*a[11]*a[14]-a[9]*a[6]*a[15]+a[9]*a[7]*a[14]+a[13]*a[6]*a[11]-a[13]*a[7]*a[10];
+  inv[4] = -a[4]*a[10]*a[15]+a[4]*a[11]*a[14]+a[8]*a[6]*a[15]-a[8]*a[7]*a[14]-a[12]*a[6]*a[11]+a[12]*a[7]*a[10];
+  inv[8] = a[4]*a[9]*a[15]-a[4]*a[11]*a[13]-a[8]*a[5]*a[15]+a[8]*a[7]*a[13]+a[12]*a[5]*a[11]-a[12]*a[7]*a[9];
+  inv[12] = -a[4]*a[9]*a[14]+a[4]*a[10]*a[13]+a[8]*a[5]*a[14]-a[8]*a[6]*a[13]-a[12]*a[5]*a[10]+a[12]*a[6]*a[9];
+  inv[1] = -a[1]*a[10]*a[15]+a[1]*a[11]*a[14]+a[9]*a[2]*a[15]-a[9]*a[3]*a[14]-a[13]*a[2]*a[11]+a[13]*a[3]*a[10];
+  inv[5] = a[0]*a[10]*a[15]-a[0]*a[11]*a[14]-a[8]*a[2]*a[15]+a[8]*a[3]*a[14]+a[12]*a[2]*a[11]-a[12]*a[3]*a[10];
+  inv[9] = -a[0]*a[9]*a[15]+a[0]*a[11]*a[13]+a[8]*a[1]*a[15]-a[8]*a[3]*a[13]-a[12]*a[1]*a[11]+a[12]*a[3]*a[9];
+  inv[13] = a[0]*a[9]*a[14]-a[0]*a[10]*a[13]-a[8]*a[1]*a[14]+a[8]*a[2]*a[13]+a[12]*a[1]*a[10]-a[12]*a[2]*a[9];
+  inv[2] = a[1]*a[6]*a[15]-a[1]*a[7]*a[14]-a[5]*a[2]*a[15]+a[5]*a[3]*a[14]+a[13]*a[2]*a[7]-a[13]*a[3]*a[6];
+  inv[6] = -a[0]*a[6]*a[15]+a[0]*a[7]*a[14]+a[4]*a[2]*a[15]-a[4]*a[3]*a[14]-a[12]*a[2]*a[7]+a[12]*a[3]*a[6];
+  inv[10] = a[0]*a[5]*a[15]-a[0]*a[7]*a[13]-a[4]*a[1]*a[15]+a[4]*a[3]*a[13]+a[12]*a[1]*a[7]-a[12]*a[3]*a[5];
+  inv[14] = -a[0]*a[5]*a[14]+a[0]*a[6]*a[13]+a[4]*a[1]*a[14]-a[4]*a[2]*a[13]-a[12]*a[1]*a[6]+a[12]*a[2]*a[5];
+  inv[3] = -a[1]*a[6]*a[11]+a[1]*a[7]*a[10]+a[5]*a[2]*a[11]-a[5]*a[3]*a[10]-a[9]*a[2]*a[7]+a[9]*a[3]*a[6];
+  inv[7] = a[0]*a[6]*a[11]-a[0]*a[7]*a[10]-a[4]*a[2]*a[11]+a[4]*a[3]*a[10]+a[8]*a[2]*a[7]-a[8]*a[3]*a[6];
+  inv[11] = -a[0]*a[5]*a[11]+a[0]*a[7]*a[9]+a[4]*a[1]*a[11]-a[4]*a[3]*a[9]-a[8]*a[1]*a[7]+a[8]*a[3]*a[5];
+  inv[15] = a[0]*a[5]*a[10]-a[0]*a[6]*a[9]-a[4]*a[1]*a[10]+a[4]*a[2]*a[9]+a[8]*a[1]*a[6]-a[8]*a[2]*a[5];
+  let det = a[0]*inv[0]+a[1]*inv[4]+a[2]*inv[8]+a[3]*inv[12];
+  det = 1 / det;
+  for (let i = 0; i < 16; i++) out[i] = inv[i] * det;
+  return out;
+}
+const M = { view: new Float32Array(16), proj: new Float32Array(16), vp: new Float32Array(16), ivp: new Float32Array(16) };
+function writeView(time) {
+  const w = canvas.width, h = canvas.height;
+  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  const eye = [cam.target[0] + Math.sin(cam.yaw) * cp * cam.dist, cam.target[1] + sp * cam.dist, cam.target[2] + Math.cos(cam.yaw) * cp * cam.dist];
+  eye[1] = Math.max(eye[1], 0.4);
+  mat4LookAt(M.view, eye, cam.target, [0, 1, 0]);
+  mat4Persp(M.proj, cam.fov * Math.PI / 180, w / h, 0.2, 600);
+  mat4Mul(M.vp, M.proj, M.view);
+  mat4Inv(M.ivp, M.vp);
+  viewData.set(M.vp, 0); viewData.set(M.ivp, 16); viewData.set(M.view, 32); viewData.set(M.proj, 48);
+  viewData.set(eye, 64); viewData[67] = SPACE_M * 0.95;
+  viewData.set(DOMAIN_MIN, 68); viewData[71] = H;
+  viewData.set([-0.45, 0.55, -0.7], 72); viewData[75] = time;
+  device.queue.writeBuffer(viewBuf, 0, viewData);
+}
+
+// --- Input -------------------------------------------------------------------------
+const pointers = new Map();
+let pinch0 = 0, dist0 = 0;
+canvas.addEventListener('pointerdown', (e) => { canvas.setPointerCapture(e.pointerId); pointers.set(e.pointerId, [e.clientX, e.clientY]); if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinch0 = Math.hypot(a[0] - b[0], a[1] - b[1]); dist0 = cam.dist; } });
+canvas.addEventListener('pointermove', (e) => {
+  if (!pointers.has(e.pointerId)) return;
+  const prev = pointers.get(e.pointerId);
+  pointers.set(e.pointerId, [e.clientX, e.clientY]);
+  if (pointers.size === 1) {
+    cam.yaw -= (e.clientX - prev[0]) * 0.006;
+    cam.pitch = Math.min(1.3, Math.max(0.03, cam.pitch + (e.clientY - prev[1]) * 0.005));
+  } else if (pointers.size === 2 && pinch0 > 0) {
+    const [a, b] = [...pointers.values()];
+    cam.dist = Math.min(70, Math.max(6, dist0 * pinch0 / Math.max(10, Math.hypot(a[0] - b[0], a[1] - b[1]))));
+  }
+});
+const up = (e) => { pointers.delete(e.pointerId); pinch0 = 0; };
+canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up);
+canvas.addEventListener('wheel', (e) => { e.preventDefault(); cam.dist = Math.min(70, Math.max(6, cam.dist * Math.exp(e.deltaY * 0.001))); }, { passive: false });
+for (const b of document.querySelectorAll('[data-form]')) b.addEventListener('click', () => { auto = false; $('#auto').classList.remove('on'); change(b.dataset.form); });
+$('#auto').addEventListener('click', () => { auto = !auto; $('#auto').classList.toggle('on', auto); holdT = 0; });
+$('#fly').addEventListener('click', () => { fly = { t: 0 }; });
+$('#count').addEventListener('change', (e) => { build(+e.target.value); phase = 'gather'; phaseT = 0.2; resets = 0; maxSpeed = 0; });
+$('#more').addEventListener('click', () => $('#panel').classList.toggle('open'));
+$('#reset').addEventListener('click', () => { build(N); phase = 'gather'; phaseT = 0.2; });
+for (const [id, key, fmt] of [['s_stiff', 'stiff', (v) => v.toFixed(0)], ['s_visc', 'visc', (v) => v.toFixed(2)], ['s_grav', 'grav', (v) => v.toFixed(2)], ['s_pull', 'pull', (v) => v.toFixed(0)], ['s_damp', 'damp', (v) => v.toFixed(1)]]) {
+  const el = $('#' + id), out = el.nextElementSibling;
+  const set = () => { ui[key] = +el.value; out.textContent = fmt(ui[key]); };
+  el.addEventListener('input', set); set();
+}
+let soak = null;
+$('#soak').addEventListener('click', () => {
+  soak = { t: 0, frames: 0, worstFps: 1e9, winT: 0, winF: 0, resets0: resets, bad0: badTotal, maxV: 0 };
+  auto = true; $('#auto').classList.add('on');
+  $('#soakbox').textContent = 'Soak test running: 10:00 left…';
+});
+
+// --- Frame -------------------------------------------------------------------------
+let depthTex = null;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h || !depthTex) {
+    canvas.width = w; canvas.height = h;
+    depthTex?.destroy();
+    depthTex = device.createTexture({ size: [w, h], format: depthFormat, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  }
+}
+build(+$('#count').value);
+let last = performance.now(), frameNo = 0, fps = 60, cpuMs = 0, gpuMs = -1, reading = false, simTime = 0;
+const t0 = performance.now();
+const zero16 = new Uint32Array(4);
+
+// For headless tests: fixed steps, no rAF.
+window.__lab = {
+  get state() { return { phase, target, next, N, resets, badTotal, maxSpeed, fps, gpuMs, cpuMs, simTime, error: errorText }; },
+  change, fly: () => { fly = { t: 0 }; }, setAuto: (on) => { auto = on; },
+  setCount: (n) => { build(n); phase = 'gather'; phaseT = 0.2; },
+  cam, step: (n = 1, dt = 1 / 60) => { for (let i = 0; i < n; i++) frame(performance.now(), dt); return device.queue.onSubmittedWorkDone(); },
+  stop: () => { running = false; },
+  // Render one frame into an offscreen texture and hand back its pixels
+  // (headless browsers may not show a WebGPU canvas in screenshots).
+  capture: async () => {
+    resize();
+    const w = canvas.width, h = canvas.height;
+    captureTex = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    frame(performance.now(), 1 / 60);
+    const bpr = Math.ceil((w * 4) / 256) * 256;
+    const buf = device.createBuffer({ size: bpr * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const enc = device.createCommandEncoder();
+    enc.copyTextureToBuffer({ texture: captureTex }, { buffer: buf, bytesPerRow: bpr }, [w, h]);
+    device.queue.submit([enc.finish()]);
+    captureTex = null;
+    await buf.mapAsync(GPUMapMode.READ);
+    const bytes = new Uint8Array(buf.getMappedRange().slice(0));
+    buf.unmap(); buf.destroy();
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return { w, h, bpr, format, b64: btoa(bin) };
+  },
+};
+let captureTex = null;
+let running = true;
+
+function frame(now, fixedDt) {
+  const wall = (now - last) / 1000; last = now;
+  const dt = fixedDt ?? Math.min(wall, 0.1);
+  if (!fixedDt) fps += ((1 / Math.max(wall, 1e-3)) - fps) * 0.05;
+  const cpu0 = performance.now();
+  resize();
+  const subs = Math.min(6, Math.max(2, Math.round(dt / DT)));
+  const simDt = subs * DT;
+  simTime += simDt;
+  const c = stepChoreo(simDt);
+  writeParams(c, frameNo);
+  writeView((now - t0) / 1000);
+  const readNow = frameNo % 20 === 10 && !reading;
+  if (readNow) device.queue.writeBuffer(statsBuf, 0, zero16);
+  const enc = device.createCommandEncoder();
+  const cpass = enc.beginComputePass(hasTS && readNow ? { timestampWrites: { querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } } : {});
+  cpass.setBindGroup(0, simBG);
+  cpass.setBindGroup(1, forms[target].bg);
+  const cg = Math.ceil(CELLS / 64), pg = Math.ceil(N / 64);
+  for (let s = 0; s < subs; s++) {
+    cpass.setPipeline(P.clear); cpass.dispatchWorkgroups(cg);
+    cpass.setPipeline(P.p2g1); cpass.dispatchWorkgroups(pg);
+    cpass.setPipeline(P.p2g2); cpass.dispatchWorkgroups(pg);
+    cpass.setPipeline(P.grid); cpass.dispatchWorkgroups(cg);
+    cpass.setPipeline(P.g2p); cpass.dispatchWorkgroups(pg);
+  }
+  cpass.end();
+  const rpass = enc.beginRenderPass({
+    colorAttachments: [{ view: (captureTex || ctx.getCurrentTexture()).createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.03, g: 0.02, b: 0.06, a: 1 } }],
+    depthStencilAttachment: { view: depthTex.createView(), depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: 1 },
+  });
+  rpass.setBindGroup(0, viewBG);
+  rpass.setPipeline(bgPipe); rpass.draw(3);
+  rpass.setPipeline(partPipe); rpass.setVertexBuffer(0, partBuf); rpass.draw(6, N);
+  rpass.end();
+  if (readNow) {
+    enc.copyBufferToBuffer(statsBuf, 0, statsRead, 0, 16);
+    if (hasTS) { enc.resolveQuerySet(querySet, 0, 2, tsResolve, 0); enc.copyBufferToBuffer(tsResolve, 0, tsRead, 0, 16); }
+  }
+  device.queue.submit([enc.finish()]);
+  if (readNow) {
+    reading = true;
+    const jobs = [statsRead.mapAsync(GPUMapMode.READ)];
+    if (hasTS) jobs.push(tsRead.mapAsync(GPUMapMode.READ));
+    Promise.all(jobs).then(() => {
+      const s = new Uint32Array(statsRead.getMappedRange().slice(0));
+      statsRead.unmap();
+      maxSpeed = s[0] / 100 * H;
+      if (s[1] > 0) { badTotal += s[1]; resets++; }
+      if (hasTS) {
+        const t = new BigUint64Array(tsRead.getMappedRange().slice(0));
+        tsRead.unmap();
+        const ms = Number(t[1] - t[0]) / 1e6;
+        if (ms > 0 && ms < 1000) gpuMs = gpuMs < 0 ? ms : gpuMs + (ms - gpuMs) * 0.2;
+      }
+      if (soak) soak.maxV = Math.max(soak.maxV, maxSpeed);
+      reading = false;
+    }).catch(() => { reading = false; });
+  }
+  cpuMs += ((performance.now() - cpu0) - cpuMs) * 0.1;
+  frameNo++;
+  // Soak bookkeeping (real time, not fixed steps).
+  if (soak && !fixedDt) {
+    soak.t += wall; soak.frames++; soak.winT += wall; soak.winF++;
+    if (soak.winT >= 1) { soak.worstFps = Math.min(soak.worstFps, soak.winF / soak.winT); soak.winT = 0; soak.winF = 0; }
+    const left = Math.max(0, 600 - soak.t);
+    if (left > 0) {
+      if (frameNo % 30 === 0) $('#soakbox').textContent = `Soak test running: ${Math.floor(left / 60)}:${String(Math.floor(left % 60)).padStart(2, '0')} left · resets ${resets - soak.resets0}`;
+    } else {
+      const r = resets - soak.resets0;
+      const avg = soak.frames / soak.t;
+      const pass = r === 0 && soak.maxV < 39;
+      $('#soakbox').textContent = `${pass ? 'PASS' : 'FAIL'} · 10 min, ${N} particles\nresets ${r} · avg ${avg.toFixed(1)} fps · worst second ${soak.worstFps.toFixed(1)} fps\nmax ink speed ${soak.maxV.toFixed(1)} m/s${hasTS && gpuMs > 0 ? ` · sim GPU ${gpuMs.toFixed(2)} ms` : ''}`;
+      soak = null;
+    }
+  }
+  if (frameNo % 10 === 0) {
+    const pl = plan(target), shell = pl.shell;
+    statsEl.textContent =
+      `${fps.toFixed(0)} fps · CPU ${cpuMs.toFixed(2)} ms · GPU sim ${gpuMs > 0 ? gpuMs.toFixed(2) + ' ms' : 'n/a'}\n` +
+      `${N.toLocaleString()} particles of ${Math.round(SPACE_M * 100)} cm · ${pl.count.toLocaleString()} in the creature, ${(pl.active - pl.count).toLocaleString()} in the pool · ${subs}×${(DT * 1000).toFixed(1)} ms steps · grid ${DIM.join('×')}\n` +
+      `${phase} ${phase === 'melt' || phase === 'gather' ? '→ ' + (next || target) : target}${shell < 50 ? ` (hollow, ${Math.round(shell * 100)} cm skin)` : ''} · max ${maxSpeed.toFixed(1)} m/s · resets ${resets}` +
+      (errorText ? `\nGPU error: ${errorText}` : '');
+  }
+}
+function loop(now) { if (!running) return; frame(now); requestAnimationFrame(loop); }
+if (!new URLSearchParams(location.search).has('manual')) requestAnimationFrame(loop);
+for (const b of document.querySelectorAll('[data-form]')) b.classList.toggle('on', b.dataset.form === target);
+</script>
+</body>
+</html>
